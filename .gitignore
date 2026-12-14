@@ -9,3 +9,4 @@ coverage/
 plugin/build-*/
 .vscode/
 .aistudio/
+release-win/
