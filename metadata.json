@@ -1,0 +1,6 @@
+{
+  "name": "Vela Analog — Sintetizator & Sequencer",
+  "description": "Sintetizator analog-hibrid cu două oscilatoare (inclusiv supersaw), ring modulation, control de drift analogic, anvelopă dedicată de pitch, două LFO-uri, mod matrix cu 8 intrări și sequencer avansat cu 16 pași.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
