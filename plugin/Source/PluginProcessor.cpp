@@ -394,8 +394,8 @@ void MathMatrixAudioProcessor::setStateInformation (const void* data, int sizeIn
         {
             auto* seqWrap = new juce::DynamicObject();
             seqWrap->setProperty ("pattern", obj->getProperty ("pattern"));
-            seqWrap->setProperty ("bpm", obj->hasProperty ("bpm") ? obj->getProperty ("bpm") : 120.0);
-            seqWrap->setProperty ("hostSync", obj->hasProperty ("seqHostSync") ? obj->getProperty ("seqHostSync") : false);
+            seqWrap->setProperty ("bpm", obj->hasProperty ("bpm") ? obj->getProperty ("bpm") : juce::var (120.0));
+            seqWrap->setProperty ("hostSync", obj->hasProperty ("seqHostSync") ? obj->getProperty ("seqHostSync") : juce::var (false));
             applySequencerFromJson (juce::var (seqWrap));
         }
     }

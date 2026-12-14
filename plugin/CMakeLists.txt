@@ -62,7 +62,7 @@ struct EmbeddedWebAsset {
     int size;
 };
 
-inline constexpr EmbeddedWebAsset kMathMatrixWebAssets[] = {
+inline const EmbeddedWebAsset kMathMatrixWebAssets[] = {
 ${MANIFEST_ENTRIES}};
 ")
 
