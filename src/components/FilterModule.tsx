@@ -6,7 +6,7 @@ import { useSkin } from './SkinContext';
 
 interface FilterModuleProps {
   params: FilterParams;
-  onChange: (next: FilterParams) => void;
+  onChange: React.Dispatch<React.SetStateAction<FilterParams>>;
 }
 
 const FILTER_TYPES: { id: FilterType; label: string; title: string }[] = [
@@ -35,14 +35,14 @@ function formatMorph(m: number): string {
 export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, onChange }) => {
   const skin = useSkin();
   const update = <K extends keyof FilterParams>(key: K, val: FilterParams[K]) => {
-    onChange({ ...params, [key]: val });
+    onChange((prev) => ({ ...prev, [key]: val }));
   };
 
   const usesSvf = params.type === 'svf' || params.type === 'dual';
 
   return (
-    <section className="synth-panel p-2.5 flex flex-col justify-between gap-2">
-      <div className="flex items-center justify-between gap-1.5 border-b hw-divider pb-1.5">
+    <section className="synth-panel px-2.5 py-2 flex flex-col justify-between gap-1.5 h-full">
+      <div className="flex items-center justify-between gap-1.5 border-b hw-divider pb-1 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <span
             className="hw-led shrink-0"
@@ -74,7 +74,7 @@ export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, o
       </div>
 
       {/* Recessed OLED status / SVF Morph selector */}
-      <div className="flex items-center justify-between gap-1 hw-glass-screen rounded px-2 py-1">
+      <div className="flex items-center justify-between gap-1 hw-glass-screen rounded px-2 py-1 shrink-0">
         <span className="text-[10px] font-mono hw-screen-text whitespace-nowrap">
           {params.type === 'ladder' ? '4-Pole · 2×OS' : 'SVF Morph'}
         </span>
@@ -103,10 +103,8 @@ export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, o
         )}
       </div>
 
-      {/* Unified Botanical Green & Steel-Blue anodized knobs */}
-      <div
-        className={`grid ${usesSvf ? 'grid-cols-6' : 'grid-cols-5'} gap-0.5 items-end justify-items-center pt-0.5`}
-      >
+      {/* Balanced 2×3 Grid of Large (md) Hardware Knobs — fills panel cleanly with zero dead space */}
+      <div className="grid grid-cols-3 gap-x-2 gap-y-1.5 flex-1 content-center justify-items-center">
         <RotaryKnob
           label="Cutoff"
           value={params.cutoff}
@@ -114,7 +112,7 @@ export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, o
           max={20000}
           curve="log"
           defaultValue={2400}
-          size="sm"
+          size="md"
           accent="green"
           onChange={(v) => update('cutoff', v)}
           formatValue={formatHz}
@@ -125,49 +123,10 @@ export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, o
           min={0}
           max={1}
           defaultValue={0.3}
-          size="sm"
+          size="md"
           accent="green"
           onChange={(v) => update('resonance', v)}
           formatValue={(v) => `${Math.round(v * 100)}%`}
-        />
-        {usesSvf && (
-          <RotaryKnob
-            label="Morph"
-            value={params.morph}
-            min={0}
-            max={3}
-            step={0.02}
-            defaultValue={0}
-            size="sm"
-            accent="teal"
-            onChange={(v) => update('morph', v)}
-            formatValue={formatMorph}
-          />
-        )}
-        <RotaryKnob
-          label="ENV2"
-          value={params.env2Amount}
-          min={-100}
-          max={100}
-          step={1}
-          defaultValue={40}
-          bipolar
-          size="sm"
-          accent="blue"
-          onChange={(v) => update('env2Amount', Math.round(v))}
-          formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}%`}
-        />
-        <RotaryKnob
-          label="Key"
-          value={params.keytrack}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={35}
-          size="sm"
-          accent="green"
-          onChange={(v) => update('keytrack', Math.round(v))}
-          formatValue={(v) => `${Math.round(v)}%`}
         />
         <RotaryKnob
           label="Drive"
@@ -176,11 +135,50 @@ export const FilterModule: React.FC<FilterModuleProps> = React.memo(({ params, o
           max={100}
           step={1}
           defaultValue={18}
-          size="sm"
+          size="md"
           accent="teal"
           onChange={(v) => update('drive', Math.round(v))}
           formatValue={(v) => `${Math.round(v)}%`}
         />
+        <RotaryKnob
+          label="ENV2"
+          value={params.env2Amount}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={40}
+          bipolar
+          size="md"
+          accent="blue"
+          onChange={(v) => update('env2Amount', Math.round(v))}
+          formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}%`}
+        />
+        <RotaryKnob
+          label="Keytrack"
+          value={params.keytrack}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={35}
+          size="md"
+          accent="green"
+          onChange={(v) => update('keytrack', Math.round(v))}
+          formatValue={(v) => `${Math.round(v)}%`}
+        />
+        <div className={usesSvf ? 'opacity-100 transition-opacity' : 'opacity-45 transition-opacity'}>
+          <RotaryKnob
+            label="Morph"
+            value={params.morph}
+            min={0}
+            max={3}
+            step={0.02}
+            defaultValue={0}
+            size="md"
+            accent="teal"
+            onChange={(v) => update('morph', v)}
+            formatValue={usesSvf ? formatMorph : () => 'SVF'}
+          />
+        </div>
       </div>
     </section>
   );

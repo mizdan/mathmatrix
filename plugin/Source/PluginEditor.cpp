@@ -39,6 +39,11 @@ MathMatrixAudioProcessorEditor::MathMatrixAudioProcessorEditor (MathMatrixAudioP
                       if (auto* d = payload.getDynamicObject())
                           processorRef.triggerUiNoteOff (static_cast<int> (d->getProperty ("note")));
                   })
+              .withEventListener ("allNotesOff",
+                  [this] (const juce::var&)
+                  {
+                      processorRef.triggerAllNotesOff();
+                  })
               .withEventListener ("uiReady",
                   [this] (const juce::var&)
                   {
@@ -47,9 +52,16 @@ MathMatrixAudioProcessorEditor::MathMatrixAudioProcessorEditor (MathMatrixAudioP
                           webView.emitEventIfBrowserIsVisible ("mathmatrix_state", saved);
                   }))
 {
+    // Lock plugin window to exact iPad Landscape aspect ratio (1140 x 830 = 1.3735:1)
+    static constexpr double kDesignWidth  = 1140.0;
+    static constexpr double kDesignHeight = 830.0;
+    static constexpr double kAspectRatio  = kDesignWidth / kDesignHeight;
+
     setResizable (true, true);
-    setResizeLimits (960, 520, 1680, 940);
-    setSize (1320, 710);
+    setResizeLimits (684, 498, 2280, 1660); // 0.6x .. 2.0x locked iPad aspect
+    if (auto* constrainer = getConstrainer())
+        constrainer->setFixedAspectRatio (kAspectRatio);
+    setSize (1140, 830); // Crisp 1:1 default desktop VST3/AU size (exact iPad proportions)
 
     addAndMakeVisible (webView);
     webView.goToURL (juce::WebBrowserComponent::getResourceProviderRoot());
@@ -73,6 +85,8 @@ void MathMatrixAudioProcessorEditor::timerCallback()
     obj->setProperty ("driftCentsOsc2", t.driftCentsOsc2);
     obj->setProperty ("driftWarmth", t.driftWarmth);
     obj->setProperty ("activeVoices", t.activeVoices);
+    obj->setProperty ("levelL", t.levelL);
+    obj->setProperty ("levelR", t.levelR);
     obj->setProperty ("bpm", t.bpm);
     obj->setProperty ("hostPlaying", t.hostPlaying);
     obj->setProperty ("hostClockLocked", t.hostClockLocked);

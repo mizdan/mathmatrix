@@ -9,7 +9,7 @@ interface LfoModuleProps {
   lfoIndex: 1 | 2;
   params: LfoParams;
   engine: SynthEngine;
-  onChange: (next: LfoParams) => void;
+  onChange: React.Dispatch<React.SetStateAction<LfoParams>>;
 }
 
 const LFO_WAVES: { id: LfoWaveform; label: string }[] = [
@@ -53,12 +53,12 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
     }, [engine, lfoIndex]);
 
     const update = <K extends keyof LfoParams>(k: K, v: LfoParams[K]) => {
-      onChange({ ...params, [k]: v });
+      onChange((prev) => ({ ...prev, [k]: v }));
     };
 
     return (
-      <section className="synth-panel p-2.5 flex-1 flex flex-col justify-between gap-2">
-        <div className="flex items-center justify-between gap-1.5 border-b hw-divider pb-1.5">
+      <section className="synth-panel px-2.5 py-2 flex-1 flex flex-col justify-between gap-1.5">
+        <div className="flex items-center justify-between gap-1.5 border-b hw-divider pb-1">
           <div className="flex items-center gap-1.5 min-w-0">
             <span
               ref={ledRef}
@@ -71,7 +71,7 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
             <h2 className="text-[12px] font-bold tracking-wide hw-text whitespace-nowrap">
               {title}
             </h2>
-            <div className="relative w-12 h-1.5 rounded-full bg-black/40 border border-black/30 overflow-hidden shrink-0">
+            <div className="relative w-10 h-1.5 rounded-full bg-black/40 border border-black/30 overflow-hidden shrink-0">
               <div className="absolute top-0 bottom-0 left-1/2 w-px bg-white/25" />
               <div
                 ref={barFillRef}
@@ -112,7 +112,7 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
                 key={w.id}
                 type="button"
                 onClick={() => update('waveform', w.id)}
-                className={`py-1 rounded text-[10px] font-medium transition-all whitespace-nowrap ${
+                className={`py-1 rounded text-[9.5px] font-medium transition-all whitespace-nowrap ${
                   active ? 'hw-btn-teal' : 'hw-btn'
                 }`}
               >
@@ -122,15 +122,15 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
           })}
         </div>
 
-        {/* Teal satin aluminum knobs */}
-        <div className="grid grid-cols-3 gap-1 items-center justify-items-center pt-0.5">
+        {/* Large md hardware knobs */}
+        <div className="grid grid-cols-3 gap-1 items-center justify-items-center">
           {params.sync ? (
             <div className="flex flex-col items-center gap-1 w-full">
               <select
                 aria-label={`${title} tempo division`}
                 value={params.syncDivision}
                 onChange={(e) => update('syncDivision', e.target.value as LfoSyncDivision)}
-                className="w-full h-8 px-1 rounded hw-glass-screen hw-screen-text font-mono text-[11px] text-center focus:outline-none"
+                className="w-full h-9 px-1 rounded hw-glass-screen hw-screen-text font-mono text-[11px] text-center focus:outline-none"
               >
                 {SYNC_DIVS.map((d) => (
                   <option key={d} value={d} className="bg-[#151a22] text-[#edf7fb]">
@@ -148,7 +148,7 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
               max={30}
               curve="log"
               defaultValue={1.5}
-              size="sm"
+              size="md"
               accent="teal"
               onChange={(v) => update('rate', v)}
               formatValue={(v) => `${v < 10 ? v.toFixed(1) : Math.round(v)}Hz`}
@@ -160,7 +160,7 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
             min={0}
             max={1}
             defaultValue={0.6}
-            size="sm"
+            size="md"
             accent="teal"
             onChange={(v) => update('depth', v)}
             formatValue={(v) => `${Math.round(v * 100)}%`}
@@ -171,7 +171,7 @@ export const LfoModule: React.FC<LfoModuleProps> = React.memo(
             min={0}
             max={2.5}
             defaultValue={0}
-            size="sm"
+            size="md"
             accent="teal"
             onChange={(v) => update('fadeIn', v)}
             formatValue={(v) => (v < 0.01 ? '0ms' : `${v.toFixed(1)}s`)}

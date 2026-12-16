@@ -3,18 +3,26 @@ import {
   ASM2_FILTER_WORKLET_CODE,
 } from './asm2FilterWorklet';
 import {
+  PWM_OSC_PROCESSOR_NAME,
+  PWM_OSC_WORKLET_CODE,
+} from './pwmOscWorklet';
+import {
   lfoDivisionToHz,
   midiToFreq,
   quantizeNoteToScale,
   seqDivisionToStepSeconds,
 } from './musicUtils';
 import {
+  DEFAULT_STEP_SLIDE_TIME,
   DELAY_DIVISION_BEATS,
   DelaySyncDivision,
   EnvelopeParams,
   FilterParams,
   LfoParams,
   LiveTelemetry,
+  MAX_STEP_SLIDE_TIME,
+  MIN_STEP_SLIDE_TIME,
+  NoiseType,
   OscParams,
   OscWaveform,
   SequencerPattern,
@@ -24,12 +32,16 @@ import { nativeBridge } from './nativeBridge';
 
 interface OscBank {
   nodes: OscillatorNode[];
+  noiseNodes: AudioBufferSourceNode[];
+  pwmNode: AudioWorkletNode | null;
+  lastPwStep: number;
   sideGainL: GainNode | null;
   sideGainR: GainNode | null;
   centerGain: GainNode;
   panners: StereoPannerNode[];
   ratios: number[];
   waveform: OscWaveform;
+  noiseType: NoiseType;
   isUnison: boolean;
   output: GainNode;
 }
@@ -54,6 +66,9 @@ interface ActiveVoice {
   heldNotes: number[];
   targetFreq: number;
   currentFreq: number;
+  glideStartPitch: number;
+  glideTargetPitch: number;
+  glideProgress: number;
   stepGlideSec: number;
   velocity: number; // 0..1
   randomVal: number; // -1..1 per-note random for Mod Matrix
@@ -65,7 +80,9 @@ interface ActiveVoice {
   released: boolean;
   isSeqVoice: boolean;
   scheduledRetriggers: ScheduledVoiceRetrigger[];
+  scheduledReleases: number[];
   pendingReleaseTime: number | null;
+  fadeOutStartTime: number;
 
   // Per-voice vintage component tolerance (slop)
   slopOsc1Cents: number;
@@ -158,6 +175,17 @@ function buildAnalogPeriodicWave(
   return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
 }
 
+function buildPulsePeriodicWave(ctx: AudioContext, duty: number): PeriodicWave {
+  const harmonics = 32;
+  const real = new Float32Array(harmonics);
+  const imag = new Float32Array(harmonics);
+  const d = Math.max(0.05, Math.min(0.95, duty));
+  for (let n = 1; n < harmonics; n++) {
+    imag[n] = (2 / (n * Math.PI)) * Math.sin(n * Math.PI * d);
+  }
+  return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+}
+
 // Safe AudioParam cancel-and-hold helper (guarantees glitch-free C0 continuity across browsers)
 function safeCancelAndHold(param: AudioParam, time: number): void {
   try {
@@ -195,14 +223,14 @@ function evalAdsrValue(
 
   let val = 0;
   if (activeElapsed < a) {
-    // True analog RC exponential attack curve (0 -> 1 smoothly)
+    // Gentle analog RC exponential attack curve (k=1.675, half steepness; 0 -> 1 smoothly)
     const t = activeElapsed / a;
-    val = (1 - Math.exp(-3.35 * t)) / (1 - Math.exp(-3.35));
+    val = (1 - Math.exp(-1.675 * t)) / (1 - Math.exp(-1.675));
   } else if (activeElapsed < a + d) {
-    // C0-continuous analog RC exponential decay curve (hits exact sustain at t=1)
+    // C0-continuous analog RC exponential decay curve (k=2.5, half steepness; hits exact sustain at t=1)
     const t = (activeElapsed - a) / d;
-    const expEnd = Math.exp(-5.0);
-    const decayNorm = (Math.exp(-5.0 * t) - expEnd) / (1 - expEnd);
+    const expEnd = Math.exp(-2.5);
+    const decayNorm = (Math.exp(-2.5 * t) - expEnd) / (1 - expEnd);
     val = s + (1 - s) * decayNorm;
   } else {
     val = s;
@@ -214,12 +242,12 @@ function evalAdsrValue(
   }
 
   if (releaseElapsed !== null) {
-    const fadeStart = Math.max(0.025, r * 1.45);
+    const fadeStart = Math.max(0.03, r * 2.4);
     const fadeDur = 0.006; // 6ms micro fade-out to exact 0.0
     if (releaseElapsed >= fadeStart + fadeDur) {
       return 0;
     }
-    const releaseFactor = Math.exp((-releaseElapsed / r) * 5.2);
+    const releaseFactor = Math.exp((-releaseElapsed / r) * 2.6);
     val *= releaseFactor;
     if (releaseElapsed > fadeStart) {
       const fadeOut = 1 - (releaseElapsed - fadeStart) / fadeDur;
@@ -258,11 +286,14 @@ export class SynthEngine {
   private nextVoiceId = 1;
   private maxPolyphony = 6;
 
-  // Pre-allocated ASM-2 AudioWorkletNode pool (eliminates real-time audio glitches!)
+  // Pre-allocated AudioWorkletNode pools (eliminates real-time audio glitches!)
   private filterPool: AudioWorkletNode[] = [];
+  private pwmOscPool: AudioWorkletNode[] = [];
 
-  // Cached analog-imperfect PeriodicWave tables by drift tier (1..3)
+  // Cached analog-imperfect PeriodicWave tables by drift tier (1..3) + fallback PWM pulse tables
   private analogWaves: Record<'sine' | 'sawtooth' | 'square', PeriodicWave[]> | null = null;
+  private pwmFallbackWaves: PeriodicWave[] | null = null;
+  private noiseBuffers: Record<NoiseType, AudioBuffer> | null = null;
   private lastDriftTier = 0;
 
   // Global Audio Nodes
@@ -270,16 +301,25 @@ export class SynthEngine {
   private globalNoiseGain: GainNode | null = null;
   private chorusDry: GainNode | null = null;
   private chorusWet: GainNode | null = null;
+  private chorusOut: GainNode | null = null;
   private chorusDelayL: DelayNode | null = null;
   private chorusDelayR: DelayNode | null = null;
   private chorusLfo: OscillatorNode | null = null;
   private delayDry: GainNode | null = null;
   private delayWet: GainNode | null = null;
+  private delayOut: GainNode | null = null;
   private delayNode: DelayNode | null = null;
+  private delayFilter: BiquadFilterNode | null = null;
   private delayFeedback: GainNode | null = null;
   private masterGain: GainNode | null = null;
+  private analyserL: AnalyserNode | null = null;
+  private analyserR: AnalyserNode | null = null;
+  private meterBufL = new Float32Array(256);
+  private meterBufR = new Float32Array(256);
   private workletReady = false;
   private workletLoading = false;
+  private pwmWorkletReady = false;
+  private pwmWorkletLoading = false;
 
   // Performance controls
   private pitchBend = 0; // -1..+1 (±2 semitones)
@@ -306,6 +346,8 @@ export class SynthEngine {
     driftWarmth: 0,
     activeVoices: 0,
     slotOutputs: [0, 0, 0, 0, 0, 0, 0, 0],
+    levelL: 0,
+    levelR: 0,
   };
 
   // Sequencer Scheduler State
@@ -345,12 +387,93 @@ export class SynthEngine {
   }
 
   private applyWaveToOsc(osc: OscillatorNode, waveform: OscWaveform, driftTier: number): void {
+    if (waveform === 'noise') return;
     const base: 'sine' | 'sawtooth' | 'square' = waveform === 'supersaw' ? 'sawtooth' : waveform;
     if (driftTier === 0 || !this.analogWaves) {
       osc.type = base;
     } else {
       osc.setPeriodicWave(this.analogWaves[base][driftTier - 1]);
     }
+  }
+
+  private buildNoiseBuffers(ctx: AudioContext): Record<NoiseType, AudioBuffer> {
+    const sr = ctx.sampleRate;
+    const len = sr * 4; // 4 seconds seamless stereo loop
+
+    // 1. White Noise (crisp full-spectrum studio noise)
+    const whiteBuf = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = whiteBuf.getChannelData(ch);
+      for (let i = 0; i < len; i++) {
+        d[i] = (Math.random() * 2 - 1) * 0.68;
+      }
+    }
+
+    // 2. Pink Noise (Paul Kellet -3dB/oct warm analog filter)
+    const pinkBuf = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = pinkBuf.getChannelData(ch);
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        b0 = 0.99886 * b0 + w * 0.0555179;
+        b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.96900 * b2 + w * 0.1538520;
+        b3 = 0.86650 * b3 + w * 0.3104856;
+        b4 = 0.55000 * b4 + w * 0.5329522;
+        b5 = -0.7616 * b5 - w * 0.0168980;
+        const p = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+        b6 = w * 0.115926;
+        d[i] = Math.max(-1, Math.min(1, p * 0.145));
+      }
+    }
+
+    // 3. Brown / Red Noise (-6dB/oct deep seismic rumble, DC-stabilized)
+    const brownBuf = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = brownBuf.getChannelData(ch);
+      let last = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        last = (last + 0.032 * w) / 1.032;
+        d[i] = Math.max(-1, Math.min(1, last * 3.1));
+      }
+    }
+
+    // 4. Metallic Noise (15-bit hardware LFSR XOR digital shift-register noise, pitched via playbackRate)
+    const metalBuf = ctx.createBuffer(2, len, sr);
+    const stepSamples = Math.max(2, Math.round(sr / 3520)); // Calibrated to A4 = 440Hz * 8x shift clock
+    for (let ch = 0; ch < 2; ch++) {
+      const d = metalBuf.getChannelData(ch);
+      let lfsr = ch === 0 ? 0x5a3d : 0x71c9;
+      let hold = 0;
+      let prev = 0;
+      for (let i = 0; i < len; i++) {
+        if (i % stepSamples === 0) {
+          const bit = ((lfsr >> 0) ^ (lfsr >> 1) ^ (lfsr >> 6)) & 1;
+          lfsr = ((lfsr >> 1) | (bit << 14)) & 0x7fff;
+          if (lfsr === 0) lfsr = 0x5a3d;
+          // Crisp pitched XOR pulse + subtle harmonic edge
+          hold = (lfsr & 1 ? 1 : -1) * 0.62 + (((lfsr >> 3) & 1) ? 0.18 : -0.18);
+        }
+        // Subtle 1-pole anti-harsh smoothing
+        prev += (hold - prev) * 0.62;
+        d[i] = prev;
+      }
+    }
+
+    return { white: whiteBuf, pink: pinkBuf, brown: brownBuf, metallic: metalBuf };
+  }
+
+  private computeNoisePlaybackRate(noiseType: NoiseType, baseFreq: number, detuneCents = 0): number {
+    const detMult = Math.pow(2, detuneCents / 1200);
+    if (noiseType === 'metallic') {
+      // Full musical keyboard pitch tracking for metallic LFSR noise
+      return Math.max(0.06, Math.min(10, (baseFreq / 440) * detMult));
+    }
+    // Gentle tonal clock-rate scaling for White / Pink / Brown noise (responds subtly to octave/pitch/spread)
+    const gentleTrack = Math.pow(Math.max(20, baseFreq) / 261.63, 0.2);
+    return Math.max(0.28, Math.min(3.5, gentleTrack * detMult));
   }
 
   public initAudio(): AudioContext {
@@ -387,10 +510,15 @@ export class SynthEngine {
         buildAnalogPeriodicWave(ctx, 'square', 1.0),
       ],
     };
+    this.pwmFallbackWaves = Array.from({ length: 33 }, (_, i) =>
+      buildPulsePeriodicWave(ctx, 0.05 + (i / 32) * 0.9)
+    );
+    this.noiseBuffers = this.buildNoiseBuffers(ctx);
     this.lastDriftTier = this.getDriftTier(this.patch.master.analogDrift);
 
-    // Load ASM-2 AudioWorklet & pre-allocate persistent filter pool
+    // Load ASM-2 Filter & PolyBLEP PWM Oscillator AudioWorklets & pre-allocate persistent pools
     this.loadAsm2Worklet(ctx);
+    this.loadPwmOscWorklet(ctx);
 
     // Voice summing bus
     this.voiceBus = ctx.createGain();
@@ -446,6 +574,7 @@ export class SynthEngine {
     this.chorusLfo.start();
 
     const chorusOut = ctx.createGain();
+    this.chorusOut = chorusOut;
     this.voiceBus.connect(this.chorusDry);
     this.chorusDry.connect(chorusOut);
 
@@ -465,8 +594,10 @@ export class SynthEngine {
     const delayFilter = ctx.createBiquadFilter();
     delayFilter.type = 'lowpass';
     delayFilter.frequency.value = 3600;
+    this.delayFilter = delayFilter;
 
     const delayOut = ctx.createGain();
+    this.delayOut = delayOut;
     chorusOut.connect(this.delayDry);
     this.delayDry.connect(delayOut);
 
@@ -489,6 +620,16 @@ export class SynthEngine {
     delayOut.connect(this.masterGain);
     this.masterGain.connect(limiter);
     limiter.connect(ctx.destination);
+
+    // Stereo L/R Output Metering Tap (zero-latency sidechain, never alters audio path)
+    const meterSplitter = ctx.createChannelSplitter(2);
+    this.analyserL = ctx.createAnalyser();
+    this.analyserR = ctx.createAnalyser();
+    this.analyserL.fftSize = 256;
+    this.analyserR.fftSize = 256;
+    limiter.connect(meterSplitter);
+    meterSplitter.connect(this.analyserL, 0);
+    meterSplitter.connect(this.analyserR, 1);
 
     this.applyMasterEffects();
     this.startModulationLoop();
@@ -556,6 +697,66 @@ export class SynthEngine {
     }
   }
 
+  private loadPwmOscWorklet(ctx: AudioContext): void {
+    if (this.pwmWorkletReady || this.pwmWorkletLoading || !ctx.audioWorklet) return;
+    this.pwmWorkletLoading = true;
+    try {
+      const blob = new Blob([PWM_OSC_WORKLET_CODE], { type: 'application/javascript' });
+      const url = URL.createObjectURL(blob);
+      ctx.audioWorklet
+        .addModule(url)
+        .then(() => {
+          this.pwmWorkletReady = true;
+          this.pwmWorkletLoading = false;
+          URL.revokeObjectURL(url);
+          const poolSize = this.maxPolyphony * 2 + 4;
+          for (let i = 0; i < poolSize; i++) {
+            const node = new AudioWorkletNode(ctx, PWM_OSC_PROCESSOR_NAME, {
+              numberOfInputs: 0,
+              numberOfOutputs: 1,
+              outputChannelCount: [2],
+            });
+            this.pwmOscPool.push(node);
+          }
+        })
+        .catch(() => {
+          this.pwmWorkletLoading = false;
+          URL.revokeObjectURL(url);
+        });
+    } catch {
+      this.pwmWorkletLoading = false;
+    }
+  }
+
+  private acquirePwmOsc(pw: number, unisonCents: number, panWidth: number): AudioWorkletNode | null {
+    if (!this.pwmWorkletReady || !this.ctx) return null;
+    const node = this.pwmOscPool.pop();
+    if (node) {
+      node.port.postMessage({ type: 'reset', pw, unisonCents, panWidth });
+      return node;
+    }
+    const created = new AudioWorkletNode(this.ctx, PWM_OSC_PROCESSOR_NAME, {
+      numberOfInputs: 0,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    created.port.postMessage({ type: 'reset', pw, unisonCents, panWidth });
+    return created;
+  }
+
+  private releasePwmOsc(node: AudioWorkletNode | null): void {
+    if (!node) return;
+    try {
+      node.disconnect();
+    } catch {
+      // ignore
+    }
+    const maxPool = this.maxPolyphony * 2 + 4;
+    if (this.pwmOscPool.length < maxPool) {
+      this.pwmOscPool.push(node);
+    }
+  }
+
   private filterTypeToTopology(type: FilterParams['type']): number {
     if (type === 'svf') return 0;
     if (type === 'ladder') return 1;
@@ -565,6 +766,34 @@ export class SynthEngine {
   public getLiveTelemetry(): LiveTelemetry {
     if (nativeBridge.isNativePlugin()) {
       return nativeBridge.getTelemetry();
+    }
+    if (this.ctx && this.ctx.state === 'running' && this.analyserL && this.analyserR) {
+      this.analyserL.getFloatTimeDomainData(this.meterBufL);
+      this.analyserR.getFloatTimeDomainData(this.meterBufR);
+      let sumL = 0;
+      let sumR = 0;
+      let peakL = 0;
+      let peakR = 0;
+      const len = this.meterBufL.length;
+      for (let i = 0; i < len; i++) {
+        const sL = this.meterBufL[i];
+        const sR = this.meterBufR[i];
+        sumL += sL * sL;
+        sumR += sR * sR;
+        const aL = sL < 0 ? -sL : sL;
+        const aR = sR < 0 ? -sR : sR;
+        if (aL > peakL) peakL = aL;
+        if (aR > peakR) peakR = aR;
+      }
+      const rmsL = Math.sqrt(sumL / len);
+      const rmsR = Math.sqrt(sumR / len);
+      const lvlL = Math.min(1.5, rmsL * 0.92 + peakL * 0.35);
+      const lvlR = Math.min(1.5, rmsR * 0.92 + peakR * 0.35);
+      this.telemetry.levelL = lvlL < 0.0005 ? 0 : lvlL;
+      this.telemetry.levelR = lvlR < 0.0005 ? 0 : lvlR;
+    } else {
+      this.telemetry.levelL = 0;
+      this.telemetry.levelR = 0;
     }
     return this.telemetry;
   }
@@ -586,26 +815,51 @@ export class SynthEngine {
     if (nextTier !== this.lastDriftTier) {
       this.lastDriftTier = nextTier;
       for (const v of this.voices) {
+        if (v.isStopping) continue;
         for (const o of v.osc1.nodes) this.applyWaveToOsc(o, v.osc1.waveform, nextTier);
         for (const o of v.osc2.nodes) this.applyWaveToOsc(o, v.osc2.waveform, nextTier);
       }
     }
 
-    // Live per-oscillator waveform or 2-voice Unison changes on held voices (smooth click-free crossfade!)
+    // Live per-oscillator waveform, noise flavor, or 2-voice Unison changes on held voices (smooth click-free crossfade!)
+    const prevNoise1 = prevPatch.osc1.noiseType ?? 'white';
+    const nextNoise1 = newPatch.osc1.noiseType ?? 'white';
     if (
       prevPatch.osc1.waveform !== newPatch.osc1.waveform ||
-      prevPatch.osc1.unison !== newPatch.osc1.unison
+      prevPatch.osc1.unison !== newPatch.osc1.unison ||
+      (newPatch.osc1.waveform === 'noise' && prevNoise1 !== nextNoise1)
     ) {
       for (const v of this.voices) {
-        this.rebuildOscBank(v, 1, newPatch.osc1.waveform, newPatch.osc1.unison, newPatch.osc1.spread);
+        if (v.isStopping) continue;
+        this.rebuildOscBank(
+          v,
+          1,
+          newPatch.osc1.waveform,
+          nextNoise1,
+          newPatch.osc1.unison,
+          newPatch.osc1.spread,
+          newPatch.osc1.pulseWidth ?? 50
+        );
       }
     }
+    const prevNoise2 = prevPatch.osc2.noiseType ?? 'white';
+    const nextNoise2 = newPatch.osc2.noiseType ?? 'white';
     if (
       prevPatch.osc2.waveform !== newPatch.osc2.waveform ||
-      prevPatch.osc2.unison !== newPatch.osc2.unison
+      prevPatch.osc2.unison !== newPatch.osc2.unison ||
+      (newPatch.osc2.waveform === 'noise' && prevNoise2 !== nextNoise2)
     ) {
       for (const v of this.voices) {
-        this.rebuildOscBank(v, 2, newPatch.osc2.waveform, newPatch.osc2.unison, newPatch.osc2.spread);
+        if (v.isStopping) continue;
+        this.rebuildOscBank(
+          v,
+          2,
+          newPatch.osc2.waveform,
+          nextNoise2,
+          newPatch.osc2.unison,
+          newPatch.osc2.spread,
+          newPatch.osc2.pulseWidth ?? 50
+        );
       }
     }
 
@@ -613,6 +867,7 @@ export class SynthEngine {
     if (prevPatch.filter.type !== newPatch.filter.type) {
       const topo = this.filterTypeToTopology(newPatch.filter.type);
       for (const v of this.voices) {
+        if (v.isStopping) continue;
         if (v.asm2Filter) {
           const topoParam = v.asm2Filter.parameters.get('topology');
           if (topoParam) topoParam.value = topo;
@@ -672,24 +927,103 @@ export class SynthEngine {
   private createOscBank(
     ctx: AudioContext,
     waveform: OscWaveform,
+    noiseType: NoiseType,
     isUnison: boolean,
     spreadPct: number,
     startTime: number,
-    baseFreq: number
+    baseFreq: number,
+    pulseWidthPct = 50
   ): OscBank {
     const output = ctx.createGain();
     output.gain.setValueAtTime(1, startTime);
     const nodes: OscillatorNode[] = [];
+    const noiseNodes: AudioBufferSourceNode[] = [];
     const panners: StereoPannerNode[] = [];
     const ratios: number[] = [];
+    const driftNorm = Math.max(0, Math.min(1.35, this.patch.master.analogDrift / 100));
     const driftTier = this.getDriftTier(this.patch.master.analogDrift);
     const spreadNorm = Math.max(0, Math.min(1, spreadPct / 100));
+    const initPw = Math.max(0.05, Math.min(0.95, pulseWidthPct / 100));
 
+    let pwmNode: AudioWorkletNode | null = null;
+    let lastPwStep = -1;
     let sideGainL: GainNode | null = null;
     let sideGainR: GainNode | null = null;
     const centerGain = ctx.createGain();
 
-    if (waveform === 'supersaw') {
+    if (waveform === 'square' && this.pwmWorkletReady) {
+      const unisonCents = 2.5 + spreadNorm * 37.5 + driftNorm * 4.2;
+      const panWidth = 0.14 + spreadNorm * 0.74;
+      pwmNode = this.acquirePwmOsc(initPw, unisonCents, panWidth);
+      if (pwmNode) {
+        const pFreq = pwmNode.parameters.get('frequency');
+        const pPw = pwmNode.parameters.get('pulseWidth');
+        const pUni = pwmNode.parameters.get('unison');
+        const pDet = pwmNode.parameters.get('unisonCents');
+        const pPan = pwmNode.parameters.get('panWidth');
+        const pDrift = pwmNode.parameters.get('drift');
+        if (pFreq) {
+          pFreq.cancelScheduledValues(ctx.currentTime);
+          pFreq.setValueAtTime(baseFreq, startTime);
+        }
+        if (pPw) pPw.value = initPw;
+        if (pUni) pUni.value = isUnison ? 1 : 0;
+        if (pDet) pDet.value = unisonCents;
+        if (pPan) pPan.value = panWidth;
+        if (pDrift) pDrift.value = driftNorm;
+        pwmNode.connect(output);
+      }
+    }
+
+    if (pwmNode) {
+      // Handled completely by pooled stereo PolyBLEP PWM worklet
+    } else if (waveform === 'noise' && this.noiseBuffers) {
+      const buf = this.noiseBuffers[noiseType] ?? this.noiseBuffers.white;
+      if (isUnison) {
+        const panWidth = 0.22 + spreadNorm * 0.72;
+        sideGainL = ctx.createGain();
+        sideGainL.gain.value = 0.72;
+        const panL = ctx.createStereoPanner();
+        panL.pan.value = -panWidth;
+        sideGainL.connect(panL);
+        panL.connect(output);
+
+        sideGainR = ctx.createGain();
+        sideGainR.gain.value = 0.72;
+        const panR = ctx.createStereoPanner();
+        panR.pan.value = panWidth;
+        sideGainR.connect(panR);
+        panR.connect(output);
+
+        centerGain.gain.value = 0;
+        panners.push(panL, panR);
+
+        const unisonRatios = [-1, 1];
+        for (let i = 0; i < 2; i++) {
+          const src = ctx.createBufferSource();
+          src.buffer = buf;
+          src.loop = true;
+          const rate = this.computeNoisePlaybackRate(noiseType, baseFreq, unisonRatios[i] * (4 + spreadNorm * 40));
+          src.playbackRate.setValueAtTime(rate, startTime);
+          if (i === 0) src.connect(sideGainL);
+          else src.connect(sideGainR);
+          src.start(startTime, Math.random() * 3.5);
+          noiseNodes.push(src);
+          ratios.push(unisonRatios[i]);
+        }
+      } else {
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.loop = true;
+        src.playbackRate.setValueAtTime(this.computeNoisePlaybackRate(noiseType, baseFreq, 0), startTime);
+        centerGain.gain.value = 0.92;
+        src.connect(centerGain);
+        centerGain.connect(output);
+        src.start(startTime, Math.random() * 3.5);
+        noiseNodes.push(src);
+        ratios.push(0);
+      }
+    } else if (waveform === 'supersaw') {
       // Ultra-lean 5-oscillator supersaw using only 3 GainNodes + 2 StereoPanners
       const panWidth = isUnison ? 0.45 + spreadNorm * 0.5 : 0.35 + spreadNorm * 0.4;
       sideGainL = ctx.createGain();
@@ -742,9 +1076,15 @@ export class SynthEngine {
       panners.push(panL, panR);
 
       const unisonRatios = [-1, 1];
+      const pwStep = Math.max(0, Math.min(32, Math.round(((initPw - 0.05) / 0.9) * 32)));
       for (let i = 0; i < 2; i++) {
         const osc = ctx.createOscillator();
-        this.applyWaveToOsc(osc, waveform, driftTier);
+        if (waveform === 'square' && this.pwmFallbackWaves && Math.abs(initPw - 0.5) > 0.01) {
+          osc.setPeriodicWave(this.pwmFallbackWaves[pwStep]);
+          lastPwStep = pwStep;
+        } else {
+          this.applyWaveToOsc(osc, waveform, driftTier);
+        }
         osc.frequency.setValueAtTime(baseFreq, startTime);
         if (i === 0) osc.connect(sideGainL);
         else osc.connect(sideGainR);
@@ -754,7 +1094,13 @@ export class SynthEngine {
       }
     } else {
       const osc = ctx.createOscillator();
-      this.applyWaveToOsc(osc, waveform, driftTier);
+      const pwStep = Math.max(0, Math.min(32, Math.round(((initPw - 0.05) / 0.9) * 32)));
+      if (waveform === 'square' && this.pwmFallbackWaves && Math.abs(initPw - 0.5) > 0.01) {
+        osc.setPeriodicWave(this.pwmFallbackWaves[pwStep]);
+        lastPwStep = pwStep;
+      } else {
+        this.applyWaveToOsc(osc, waveform, driftTier);
+      }
       osc.frequency.setValueAtTime(baseFreq, startTime);
       centerGain.gain.value = 0.85;
       osc.connect(centerGain);
@@ -764,15 +1110,31 @@ export class SynthEngine {
       ratios.push(0);
     }
 
-    return { nodes, sideGainL, sideGainR, centerGain, panners, ratios, waveform, isUnison, output };
+    return {
+      nodes,
+      noiseNodes,
+      pwmNode,
+      lastPwStep,
+      sideGainL,
+      sideGainR,
+      centerGain,
+      panners,
+      ratios,
+      waveform,
+      noiseType,
+      isUnison,
+      output,
+    };
   }
 
   private rebuildOscBank(
     voice: ActiveVoice,
     oscIdx: 1 | 2,
     newWaveform: OscWaveform,
+    newNoiseType: NoiseType,
     isUnison: boolean,
-    spreadPct: number
+    spreadPct: number,
+    pulseWidthPct = 50
   ): void {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
@@ -789,6 +1151,18 @@ export class SynthEngine {
         } catch {
           // ignore
         }
+      }
+      for (const n of oldBank.noiseNodes) {
+        try {
+          n.stop();
+          n.disconnect();
+        } catch {
+          // ignore
+        }
+      }
+      if (oldBank.pwmNode) {
+        this.releasePwmOsc(oldBank.pwmNode);
+        oldBank.pwmNode = null;
       }
       try {
         oldBank.sideGainL?.disconnect();
@@ -810,10 +1184,12 @@ export class SynthEngine {
     const newBank = this.createOscBank(
       this.ctx,
       newWaveform,
+      newNoiseType,
       isUnison,
       spreadPct,
       now,
-      bankFreq
+      bankFreq,
+      pulseWidthPct
     );
     newBank.output.gain.setValueAtTime(0.0001, now);
     newBank.output.gain.linearRampToValueAtTime(1, now + 0.014);
@@ -844,12 +1220,31 @@ export class SynthEngine {
     time: number,
     cancelExisting: boolean
   ): void {
+    if (bank.pwmNode) {
+      const pFreq = bank.pwmNode.parameters.get('frequency');
+      if (pFreq) {
+        if (cancelExisting) {
+          pFreq.cancelScheduledValues(time);
+        }
+        pFreq.setValueAtTime(freq, time);
+      }
+    }
     for (let i = 0; i < bank.nodes.length; i++) {
       const osc = bank.nodes[i];
       if (cancelExisting) {
         osc.frequency.cancelScheduledValues(time);
       }
       osc.frequency.setValueAtTime(freq, time);
+    }
+    for (let i = 0; i < bank.noiseNodes.length; i++) {
+      const src = bank.noiseNodes[i];
+      if (cancelExisting) {
+        src.playbackRate.cancelScheduledValues(time);
+      }
+      src.playbackRate.setValueAtTime(
+        this.computeNoisePlaybackRate(bank.noiseType, freq, 0),
+        time
+      );
     }
   }
 
@@ -890,12 +1285,21 @@ export class SynthEngine {
       safeCancelAndHold(declickGain.gain, startTime);
       declickGain.gain.linearRampToValueAtTime(1, startTime + 0.004);
     }
-    const attackTarget = Math.max(0.001, peakAmp * 1.036);
-    const attackTau = Math.max(0.0025, attack1 / 3.35);
-    const decayTau = Math.max(0.006, decay1 / 5.0);
+    // Half-steepness RC exponential curvature: k_A = 1.675, k_D = 2.5
+    // Calibrated targets ensure exact peakAmp at t=attack1 and exact sustainLevel at t=attack1+decay1
+    const attackTarget = Math.max(0.001, peakAmp * 1.2305); // 1 / (1 - e^-1.675)
+    const attackTau = Math.max(0.002, attack1 / 1.675);
+    const decayTau = Math.max(0.0025, decay1 / 2.5);
+    const decayUndershoot = sustainLevel - Math.max(0, peakAmp - sustainLevel) * 0.089425; // e^-2.5 / (1 - e^-2.5)
+    const decayEndTime = startTime + attack1 + decay1;
 
     vca.gain.setTargetAtTime(attackTarget, startTime, attackTau);
-    vca.gain.setTargetAtTime(sustainLevel, startTime + attack1, decayTau);
+    vca.gain.setTargetAtTime(decayUndershoot, startTime + attack1, decayTau);
+    if (isFreshVoice) {
+      vca.gain.setValueAtTime(sustainLevel, decayEndTime);
+    } else {
+      vca.gain.setTargetAtTime(sustainLevel, decayEndTime, 0.004);
+    }
   }
 
   public noteOn(
@@ -905,6 +1309,7 @@ export class SynthEngine {
       time?: number;
       isSeqVoice?: boolean;
       slide?: boolean;
+      slideTime?: number;
       accent?: boolean;
       cutoffLockOffset?: number;
     }
@@ -918,6 +1323,8 @@ export class SynthEngine {
     const velNorm = Math.max(0.05, Math.min(1, velocity / 127));
     const isSeq = options?.isSeqVoice ?? false;
     const slide = options?.slide ?? false;
+    const rawSlideTime = options?.slideTime ?? DEFAULT_STEP_SLIDE_TIME;
+    const clampedSlideTime = Math.max(MIN_STEP_SLIDE_TIME, Math.min(MAX_STEP_SLIDE_TIME, rawSlideTime));
     const accent = options?.accent ?? false;
     const cutoffLock = (options?.cutoffLockOffset ?? 0) / 100;
     const globalLegato = this.patch.master.legato;
@@ -928,15 +1335,52 @@ export class SynthEngine {
     // Reuses the active voice continuously without resetting filter state or causing zero-crossing clicks!
     if ((isMono || globalLegato || slide) && this.voices.length > 0) {
       const liveVoices = this.voices.filter((v) => !v.isStopping);
-      const existing =
-        liveVoices.find((v) => !v.released || (v.pendingReleaseTime !== null && startTime < v.pendingReleaseTime + 0.2)) ??
-        (isMono ? liveVoices[liveVoices.length - 1] : undefined);
+      const isVoiceAliveAt = (v: ActiveVoice): boolean => {
+        if (!v.released) return true;
+        if (v.scheduledRetriggers.length > 0) return true;
+        const lastRel =
+          v.scheduledReleases.length > 0
+            ? v.scheduledReleases[v.scheduledReleases.length - 1]
+            : v.pendingReleaseTime;
+        return lastRel !== null && startTime < lastRel + 0.2;
+      };
+
+      let existing: ActiveVoice | undefined;
+      if (isSeq && this.seqLastHeldVoiceId !== null) {
+        existing = liveVoices.find((v) => v.id === this.seqLastHeldVoiceId);
+      }
+      if (!existing) {
+        const pool = isMono
+          ? liveVoices
+          : liveVoices.filter((v) => (isSeq ? v.isSeqVoice : !v.isSeqVoice));
+        for (let i = pool.length - 1; i >= 0; i--) {
+          if (isVoiceAliveAt(pool[i])) {
+            existing = pool[i];
+            break;
+          }
+        }
+        if (!existing && isMono) {
+          existing = liveVoices[liveVoices.length - 1];
+        }
+      }
 
       if (existing && (isMono || globalLegato || slide)) {
+        const lastScheduledTrig =
+          existing.scheduledRetriggers.length > 0
+            ? existing.scheduledRetriggers[existing.scheduledRetriggers.length - 1].time
+            : existing.startTime;
+        const lastScheduledRel =
+          existing.scheduledReleases.length > 0
+            ? existing.scheduledReleases[existing.scheduledReleases.length - 1]
+            : existing.pendingReleaseTime;
+        const hasPendingTrigAfterRel =
+          existing.scheduledRetriggers.length > 0 &&
+          (lastScheduledRel === null || lastScheduledTrig >= lastScheduledRel);
         const wasStillHeld =
-          (!existing.released && existing.pendingReleaseTime === null) ||
-          (existing.pendingReleaseTime !== null && startTime <= existing.pendingReleaseTime + 0.015);
-        const legatoActive = slide || (wasStillHeld && (globalLegato || isMono));
+          ((!existing.released || hasPendingTrigAfterRel) &&
+            (lastScheduledRel === null || lastScheduledTrig >= lastScheduledRel)) ||
+          (lastScheduledRel !== null && startTime <= lastScheduledRel + 0.004);
+        const legatoActive = wasStillHeld && (slide || globalLegato || isMono);
 
         // Cancel pending disposal timeout so reused voice stays alive cleanly
         if (existing.stopTimeout) {
@@ -957,24 +1401,42 @@ export class SynthEngine {
           existing.heldNotes.push(midiNote);
         }
 
-        const skipEnv1 = slide || (legatoActive && this.patch.env1.legato);
-        const skipEnv2 = slide || (legatoActive && this.patch.env2.legato);
-        const skipPitchEnv = slide || (legatoActive && this.patch.pitchEnv.legato);
+        const skipEnv1 = wasStillHeld && (slide || (legatoActive && this.patch.env1.legato));
+        const skipEnv2 = wasStillHeld && (slide || (legatoActive && this.patch.env2.legato));
+        const skipPitchEnv = wasStillHeld && (slide || (legatoActive && this.patch.pitchEnv.legato));
         const peakAmp = Math.min(1.25, velNorm * (accent ? 1.25 : 1.0));
-        const stepGlideSec = slide ? Math.max(0.065, this.patch.master.glide) : 0;
-        const effectiveGlide = Math.max(this.patch.master.glide, stepGlideSec);
+        const stepGlideSec = slide ? clampedSlideTime : 0;
+        const effectiveGlide = stepGlideSec > 0 ? stepGlideSec : this.patch.master.glide;
         const shouldGlidePitch = effectiveGlide > 0.002;
 
-        // Schedule continuous AudioParam VCA transition at exact startTime (never snaps!)
+        // Cancel any previously scheduled future releases that fall at or after this new event
+        const hadFutureReleaseAtOrAfter =
+          lastScheduledRel !== null && lastScheduledRel >= startTime - 0.004;
+        existing.scheduledReleases = existing.scheduledReleases.filter(
+          (t) => t < startTime - 0.004
+        );
+        if (existing.pendingReleaseTime !== null && existing.pendingReleaseTime >= startTime - 0.004) {
+          existing.pendingReleaseTime = null;
+        }
+
+        // Schedule continuous AudioParam VCA transition at exact startTime (never snaps, NEVER bleeds!)
         if (!skipEnv1) {
           this.triggerVcaEnvelope(existing.vca, existing.declickGain, ctx.currentTime, startTime, peakAmp, false);
-        } else {
-          safeCancelAndHold(existing.declickGain.gain, startTime);
-          existing.declickGain.gain.linearRampToValueAtTime(1, startTime + 0.004);
+          existing.fadeOutStartTime = Number.POSITIVE_INFINITY;
+        } else if (hadFutureReleaseAtOrAfter) {
+          // A future release was previously scheduled at or right before startTime; cancel only that release
+          // and continue decaying naturally to exact sustain (0.0 when sustain === 0 — ZERO floor bleed!).
+          if (startTime < existing.fadeOutStartTime) {
+            safeCancelAndHold(existing.declickGain.gain, startTime);
+            existing.fadeOutStartTime = Number.POSITIVE_INFINITY;
+          }
           safeCancelAndHold(existing.vca.gain, startTime);
-          const sustainHold = Math.max(0, peakAmp * Math.max(0.05, this.patch.env1.sustain));
-          existing.vca.gain.setTargetAtTime(sustainHold, startTime, 0.018);
+          const exactSustain = Math.max(0, peakAmp * this.patch.env1.sustain);
+          const decayTau = Math.max(0.0025, Math.max(0.008, this.patch.env1.decay) / 2.5);
+          existing.vca.gain.setTargetAtTime(exactSustain, startTime, decayTau);
         }
+        // Else (tied / already held with no pending release): leave existing vca & declickGain untouched
+        // so short-decay envelopes stay at exact 0.0 with zero bleed!
 
         const isFutureSchedule = startTime > ctx.currentTime + 0.008;
 
@@ -1010,7 +1472,6 @@ export class SynthEngine {
             snapFreq: !shouldGlidePitch,
             stepGlideSec,
           });
-          existing.pendingReleaseTime = null;
         } else {
           existing.released = false;
           existing.releaseTime = null;
@@ -1020,6 +1481,14 @@ export class SynthEngine {
           existing.stepGlideSec = stepGlideSec;
           if (!shouldGlidePitch) {
             existing.currentFreq = targetFreq;
+            const pLog = Math.log2(Math.max(16, targetFreq));
+            existing.glideStartPitch = pLog;
+            existing.glideTargetPitch = pLog;
+            existing.glideProgress = 1;
+          } else {
+            existing.glideStartPitch = Math.log2(Math.max(16, existing.currentFreq));
+            existing.glideTargetPitch = Math.log2(Math.max(16, targetFreq));
+            existing.glideProgress = 0;
           }
           existing.velocity = velNorm;
           existing.cutoffLockOffset = cutoffLock;
@@ -1043,8 +1512,8 @@ export class SynthEngine {
       }
     }
 
-    const stepGlideSec = slide ? Math.max(0.065, this.patch.master.glide) : 0;
-    const effectiveGlide = Math.max(this.patch.master.glide, stepGlideSec);
+    const stepGlideSec = slide ? clampedSlideTime : 0;
+    const effectiveGlide = stepGlideSec > 0 ? stepGlideSec : this.patch.master.glide;
     const shouldGlide = effectiveGlide > 0.002;
     const startFreq = shouldGlide && this.lastMonoFreq ? this.lastMonoFreq : targetFreq;
     this.lastMonoFreq = targetFreq;
@@ -1060,18 +1529,22 @@ export class SynthEngine {
     const osc1 = this.createOscBank(
       ctx,
       this.patch.osc1.waveform,
+      this.patch.osc1.noiseType ?? 'white',
       this.patch.osc1.unison,
       this.patch.osc1.spread,
       startTime,
-      initOsc1Freq
+      initOsc1Freq,
+      this.patch.osc1.pulseWidth ?? 50
     );
     const osc2 = this.createOscBank(
       ctx,
       this.patch.osc2.waveform,
+      this.patch.osc2.noiseType ?? 'white',
       this.patch.osc2.unison,
       this.patch.osc2.spread,
       startTime,
-      initOsc2Freq
+      initOsc2Freq,
+      this.patch.osc2.pulseWidth ?? 50
     );
 
     const osc1Gain = ctx.createGain();
@@ -1150,20 +1623,25 @@ export class SynthEngine {
       const initMult = Math.pow(2, pe.amount / 12);
       if (pe.target === 'both' || pe.target === 'osc1') {
         const f1 = Math.max(16, Math.min(18000, initOsc1Freq * initMult));
-        for (const o of osc1.nodes) o.frequency.setValueAtTime(f1, startTime);
+        this.snapBankFrequency(osc1, f1, startTime, false);
       }
       if (pe.target === 'both' || pe.target === 'osc2') {
         const f2 = Math.max(16, Math.min(18000, initOsc2Freq * initMult));
-        for (const o of osc2.nodes) o.frequency.setValueAtTime(f2, startTime);
+        this.snapBankFrequency(osc2, f2, startTime, false);
       }
     }
 
+    const startPitchLog = Math.log2(Math.max(16, startFreq));
+    const targetPitchLog = Math.log2(Math.max(16, targetFreq));
     const voice: ActiveVoice = {
       id: this.nextVoiceId++,
       note: midiNote,
       heldNotes: [midiNote],
       targetFreq,
       currentFreq: startFreq,
+      glideStartPitch: startPitchLog,
+      glideTargetPitch: targetPitchLog,
+      glideProgress: shouldGlide && Math.abs(startFreq - targetFreq) > 0.05 ? 0 : 1,
       stepGlideSec,
       velocity: velNorm,
       randomVal: Math.random() * 2 - 1,
@@ -1175,7 +1653,9 @@ export class SynthEngine {
       released: false,
       isSeqVoice: isSeq,
       scheduledRetriggers: [],
+      scheduledReleases: [],
       pendingReleaseTime: null,
+      fadeOutStartTime: Number.POSITIVE_INFINITY,
       slopOsc1Cents,
       slopOsc2Cents,
       slopCutoffOct: (Math.random() * 2 - 1) * 0.22,
@@ -1232,6 +1712,10 @@ export class SynthEngine {
           v.stepGlideSec = 0;
           if (this.patch.master.glide <= 0.002) {
             v.currentFreq = prevFreq;
+            const pLog = Math.log2(Math.max(16, prevFreq));
+            v.glideStartPitch = pLog;
+            v.glideTargetPitch = pLog;
+            v.glideProgress = 1;
             const driftNorm = this.patch.master.analogDrift / 100;
             this.snapBankFrequency(
               v.osc1,
@@ -1245,6 +1729,10 @@ export class SynthEngine {
               now,
               true
             );
+          } else {
+            v.glideStartPitch = Math.log2(Math.max(16, v.currentFreq));
+            v.glideTargetPitch = Math.log2(Math.max(16, prevFreq));
+            v.glideProgress = 0;
           }
           this.lastMonoFreq = prevFreq;
           continue;
@@ -1261,7 +1749,9 @@ export class SynthEngine {
     const now = time ?? this.ctx.currentTime;
     const rel = Math.max(0.012, this.patch.env1.release);
     const v = this.voices.find((voice) => voice.id === voiceId);
-    if (v && !v.released) {
+    if (!v || v.isStopping) return;
+    const hasQueuedTrigger = v.scheduledRetriggers.some((r) => r.time <= now + 0.002);
+    if (!v.released || hasQueuedTrigger) {
       v.heldNotes = [];
       this.releaseVoice(v, now, rel);
     }
@@ -1299,23 +1789,27 @@ export class SynthEngine {
     const isFutureRelease = safeReleaseTime > audioNow + 0.008;
 
     if (isFutureRelease) {
-      v.pendingReleaseTime = safeReleaseTime;
+      v.scheduledReleases.push(safeReleaseTime);
+      v.scheduledReleases.sort((a, b) => a - b);
+      v.pendingReleaseTime = v.scheduledReleases[v.scheduledReleases.length - 1];
     } else {
       v.released = true;
       v.releaseTime = safeReleaseTime;
       v.pendingReleaseTime = null;
+      v.scheduledReleases = [];
     }
 
-    // 1. Exponential analog RC release toward exact 0.0 (C0 continuous!)
-    const relTau = Math.max(0.006, relSec / 5.2);
+    // 1. Exponential analog RC release toward exact 0.0 (k=2.6, half steepness; C0 continuous!)
+    const relTau = Math.max(0.003, relSec / 2.6);
     safeCancelAndHold(v.vca.gain, safeReleaseTime);
     v.vca.gain.setTargetAtTime(0, safeReleaseTime, relTau);
 
     // 2. Guaranteed 8ms linear micro fade-out to exact 0.0 at the end of the exponential tail
     //    so disconnecting/stopping the voice NEVER cuts a non-zero sample (zero digital clicks!)
-    const tailSec = Math.max(relTau * 6.5, relSec * 1.65);
+    const tailSec = Math.max(relTau * 6.2, relSec * 2.4);
     const fadeOutStart = Math.max(v.startTime + 0.006, safeReleaseTime + tailSec);
     const zeroTime = fadeOutStart + 0.008;
+    v.fadeOutStartTime = fadeOutStart;
 
     if (typeof v.declickGain.gain.cancelAndHoldAtTime === 'function') {
       v.declickGain.gain.cancelAndHoldAtTime(fadeOutStart);
@@ -1344,6 +1838,8 @@ export class SynthEngine {
     v.releaseTime = safeAt;
     v.pendingReleaseTime = null;
     v.scheduledRetriggers = [];
+    v.scheduledReleases = [];
+    v.fadeOutStartTime = safeAt;
 
     safeCancelAndHold(v.declickGain.gain, safeAt);
     v.declickGain.gain.linearRampToValueAtTime(0, safeAt + fadeDur);
@@ -1367,6 +1863,18 @@ export class SynthEngine {
         } catch {
           // already stopped
         }
+      }
+      for (const n of bank.noiseNodes) {
+        try {
+          n.stop();
+          n.disconnect();
+        } catch {
+          // already stopped
+        }
+      }
+      if (bank.pwmNode) {
+        this.releasePwmOsc(bank.pwmNode);
+        bank.pwmNode = null;
       }
       try {
         bank.sideGainL?.disconnect();
@@ -1399,10 +1907,90 @@ export class SynthEngine {
   }
 
   public allNotesOff(): void {
+    this.seqLastHeldVoiceId = null;
+    this.lastMonoFreq = null;
+    if (nativeBridge.isNativePlugin()) {
+      nativeBridge.sendAllNotesOff();
+      return;
+    }
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     for (const v of [...this.voices]) {
+      v.heldNotes = [];
       this.forceStopVoice(v, now);
+    }
+    if (this.globalNoiseGain) {
+      safeCancelAndHold(this.globalNoiseGain.gain, now);
+      this.globalNoiseGain.gain.linearRampToValueAtTime(0, now + 0.006);
+    }
+  }
+
+  /**
+   * Click-free full voice & delay-tail flush when switching presets so no hanging notes,
+   * tied sequencer voices, or lingering delay echoes bleed from the previous preset.
+   */
+  public flushForPresetChange(): void {
+    this.allNotesOff();
+    if (nativeBridge.isNativePlugin() || !this.ctx) return;
+
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+
+    // Fade out and swap the delay line cleanly in 8ms so old preset echoes stop immediately
+    if (
+      this.chorusOut &&
+      this.delayOut &&
+      this.delayNode &&
+      this.delayFilter &&
+      this.delayFeedback &&
+      this.delayWet
+    ) {
+      const oldDelay = this.delayNode;
+      const oldFilter = this.delayFilter;
+      const oldFeedback = this.delayFeedback;
+      const oldWet = this.delayWet;
+
+      safeCancelAndHold(oldFeedback.gain, now);
+      oldFeedback.gain.linearRampToValueAtTime(0, now + 0.006);
+      safeCancelAndHold(oldWet.gain, now);
+      oldWet.gain.linearRampToValueAtTime(0, now + 0.008);
+
+      window.setTimeout(() => {
+        try {
+          this.chorusOut?.disconnect(oldDelay);
+        } catch {
+          // ignore
+        }
+        try {
+          oldDelay.disconnect();
+          oldFilter.disconnect();
+          oldFeedback.disconnect();
+          oldWet.disconnect();
+        } catch {
+          // ignore
+        }
+      }, 35);
+
+      const newDelay = ctx.createDelay(1.5);
+      const newFilter = ctx.createBiquadFilter();
+      newFilter.type = 'lowpass';
+      newFilter.frequency.value = 3600;
+      const newFeedback = ctx.createGain();
+      const newWet = ctx.createGain();
+      newFeedback.gain.setValueAtTime(0, now);
+      newWet.gain.setValueAtTime(0, now);
+
+      this.chorusOut.connect(newDelay);
+      newDelay.connect(newFilter);
+      newFilter.connect(newFeedback);
+      newFeedback.connect(newDelay);
+      newFilter.connect(newWet);
+      newWet.connect(this.delayOut);
+
+      this.delayNode = newDelay;
+      this.delayFilter = newFilter;
+      this.delayFeedback = newFeedback;
+      this.delayWet = newWet;
     }
   }
 
@@ -1429,11 +2017,9 @@ export class SynthEngine {
     const audioNow = this.ctx.currentTime;
     const p = this.patch;
 
-    // Update subtle shared analog noise floor proportional to active voices & drift
-    if (this.globalNoiseGain) {
-      const driftNorm = p.master.analogDrift / 100;
-      const noiseLvl = this.voices.length > 0 ? driftNorm * driftNorm * 0.016 : 0;
-      this.globalNoiseGain.gain.setTargetAtTime(noiseLvl, audioNow, 0.04);
+    // If no voices exist, keep shared analog noise floor strictly at 0.0
+    if (this.globalNoiseGain && this.voices.length === 0) {
+      this.globalNoiseGain.gain.setTargetAtTime(0, audioNow, 0.02);
     }
 
     // 1. Evaluate global LFO rates (using pre-filtered activeModIndices)
@@ -1492,33 +2078,58 @@ export class SynthEngine {
     for (let i = 0; i < 8; i++) slotActivitySum[i] = 0;
     let displayDrift1 = 0;
     let displayDrift2 = 0;
+    let maxAudibleEnv1 = 0;
 
     // 2. Process every active voice
     for (let vIdx = 0; vIdx < this.voices.length; vIdx++) {
       const v = this.voices[vIdx];
 
-      // Apply any queued sequencer mono/legato retrigger events at their exact audio clock time
-      while (v.scheduledRetriggers.length > 0 && audioNow >= v.scheduledRetriggers[0].time - 0.001) {
-        const ev = v.scheduledRetriggers.shift()!;
-        v.released = false;
-        v.releaseTime = null;
-        v.note = ev.note;
-        v.targetFreq = ev.targetFreq;
-        v.stepGlideSec = ev.stepGlideSec;
-        if (ev.snapFreq) v.currentFreq = ev.targetFreq;
-        v.velocity = ev.velocity;
-        v.cutoffLockOffset = ev.cutoffLockOffset;
-        v.accentBoost = ev.accentBoost;
-        if (!ev.skipEnv1) v.env1StartTime = ev.time;
-        if (!ev.skipEnv2) v.env2StartTime = ev.time;
-        if (!ev.skipPitchEnv) v.pitchEnvStartTime = ev.time;
-      }
+      // Apply queued sequencer retriggers AND releases in strict chronological order
+      while (true) {
+        const nextRetrig =
+          v.scheduledRetriggers.length > 0 && audioNow >= v.scheduledRetriggers[0].time - 0.001
+            ? v.scheduledRetriggers[0].time
+            : Number.POSITIVE_INFINITY;
+        const nextRel =
+          v.scheduledReleases.length > 0 && audioNow >= v.scheduledReleases[0]
+            ? v.scheduledReleases[0]
+            : Number.POSITIVE_INFINITY;
 
-      // Activate scheduled future release once audio clock reaches pendingReleaseTime
-      if (v.pendingReleaseTime !== null && audioNow >= v.pendingReleaseTime) {
-        v.released = true;
-        v.releaseTime = v.pendingReleaseTime;
-        v.pendingReleaseTime = null;
+        if (!Number.isFinite(nextRetrig) && !Number.isFinite(nextRel)) break;
+
+        if (nextRel < nextRetrig) {
+          const relTime = v.scheduledReleases.shift()!;
+          v.released = true;
+          v.releaseTime = relTime;
+          v.pendingReleaseTime =
+            v.scheduledReleases.length > 0
+              ? v.scheduledReleases[v.scheduledReleases.length - 1]
+              : null;
+        } else {
+          const ev = v.scheduledRetriggers.shift()!;
+          v.released = false;
+          v.releaseTime = null;
+          v.note = ev.note;
+          v.targetFreq = ev.targetFreq;
+          v.stepGlideSec = ev.stepGlideSec;
+          if (ev.snapFreq) {
+            v.currentFreq = ev.targetFreq;
+            const pLog = Math.log2(Math.max(16, ev.targetFreq));
+            v.glideStartPitch = pLog;
+            v.glideTargetPitch = pLog;
+            v.glideProgress = 1;
+          } else {
+            v.glideStartPitch = Math.log2(Math.max(16, v.currentFreq));
+            v.glideTargetPitch = Math.log2(Math.max(16, ev.targetFreq));
+            v.glideProgress = 0;
+          }
+          v.velocity = ev.velocity;
+          v.cutoffLockOffset = ev.cutoffLockOffset;
+          v.accentBoost = ev.accentBoost;
+          if (!ev.skipEnv1) v.env1StartTime = ev.time;
+          if (!ev.skipEnv2) v.env2StartTime = ev.time;
+          if (!ev.skipPitchEnv) v.pitchEnvStartTime = ev.time;
+        }
       }
 
       const elapsedVoice = Math.max(0, audioNow - v.startTime);
@@ -1527,15 +2138,19 @@ export class SynthEngine {
       const elapsedPitch = Math.max(0, audioNow - v.pitchEnvStartTime);
       const releaseElapsed = v.releaseTime !== null ? Math.max(0, audioNow - v.releaseTime) : null;
 
-      // Glide frequency interpolation — ZERO glide when both master Glide and step Slide are 0
-      const activeGlideSec = Math.max(p.master.glide, v.stepGlideSec);
-      if (activeGlideSec <= 0.002) {
+      // Always-Exponential 1V/Oct Analog RC Pitch Glide & Sequencer Slide
+      const activeGlideSec = v.stepGlideSec > 0 ? v.stepGlideSec : p.master.glide;
+      let isGliding = false;
+      if (activeGlideSec <= 0.002 || v.glideProgress >= 1) {
         v.currentFreq = v.targetFreq;
-      } else if (Math.abs(v.currentFreq - v.targetFreq) > 0.01) {
-        const alpha = 1 - Math.exp(-dt / (activeGlideSec * 0.35 + 0.003));
-        v.currentFreq += (v.targetFreq - v.currentFreq) * alpha;
+        v.glideProgress = 1;
       } else {
-        v.currentFreq = v.targetFreq;
+        v.glideProgress = Math.min(1, v.glideProgress + dt / activeGlideSec);
+        const u = v.glideProgress;
+        const shaped = (1 - Math.exp(-4.5 * u)) / (1 - Math.exp(-4.5));
+        const pitch = v.glideStartPitch + (v.glideTargetPitch - v.glideStartPitch) * shaped;
+        v.currentFreq = Math.pow(2, pitch);
+        isGliding = u < 1;
       }
 
       // Evaluate Envelopes (each with 4ms micro fade-in, 6ms micro fade-out, & exact release freeze!)
@@ -1545,6 +2160,7 @@ export class SynthEngine {
       const env1Val = evalAdsrValue(p.env1, elapsedEnv1, releaseElapsed, relEnv1At);
       const env2Val = evalAdsrValue(p.env2, elapsedEnv2, releaseElapsed, relEnv2At);
       const pitchEnvVal = evalAdsrValue(p.pitchEnv, elapsedPitch, releaseElapsed, relPitchAt);
+      if (env1Val > maxAudibleEnv1) maxAudibleEnv1 = env1Val;
 
       // Evaluate LFOs for this voice (retrigger + fade-in)
       const fade1 = p.lfo1.fadeIn > 0.01 ? Math.min(1, elapsedVoice / p.lfo1.fadeIn) : 1;
@@ -1553,8 +2169,10 @@ export class SynthEngine {
       const phase1 = p.lfo1.retrigger ? (this.lfo1Phase - v.lfo1StartOffset + 1) % 1 : this.lfo1Phase;
       const phase2 = p.lfo2.retrigger ? (this.lfo2Phase - v.lfo2StartOffset + 1) % 1 : this.lfo2Phase;
 
-      const lfo1Val = evalLfoWave(p.lfo1.waveform, phase1, this.lfo1Sh) * p.lfo1.depth * fade1;
-      const lfo2Val = evalLfoWave(p.lfo2.waveform, phase2, this.lfo2Sh) * p.lfo2.depth * fade2;
+      const rawLfo1 = evalLfoWave(p.lfo1.waveform, phase1, this.lfo1Sh) * fade1;
+      const rawLfo2 = evalLfoWave(p.lfo2.waveform, phase2, this.lfo2Sh) * fade2;
+      const lfo1Val = rawLfo1 * p.lfo1.depth;
+      const lfo2Val = rawLfo2 * p.lfo2.depth;
 
       // Update Organic Brownian + Thermal Drift Walk per oscillator
       v.driftPhase1A += dt * 0.43;
@@ -1578,6 +2196,8 @@ export class SynthEngine {
       // Accumulate 8-Slot Mod Matrix destinations
       let modOsc1Pitch = 0;
       let modOsc2Pitch = 0;
+      let modOsc1Pw = 0;
+      let modOsc2Pw = 0;
       let modOsc1Level = 0;
       let modOsc2Level = 0;
       let modOsc1Spread = 0;
@@ -1645,6 +2265,16 @@ export class SynthEngine {
           case 'bothPitch':
             modOsc1Pitch += out * 12;
             modOsc2Pitch += out * 12;
+            break;
+          case 'osc1Pw':
+            modOsc1Pw += out * 45;
+            break;
+          case 'osc2Pw':
+            modOsc2Pw += out * 45;
+            break;
+          case 'bothPw':
+            modOsc1Pw += out * 45;
+            modOsc2Pw += out * 45;
             break;
           case 'osc1Level':
             modOsc1Level += out;
@@ -1728,8 +2358,22 @@ export class SynthEngine {
       const spread1 = Math.max(0, Math.min(100, p.osc1.spread + modOsc1Spread));
       const spread2 = Math.max(0, Math.min(100, p.osc2.spread + modOsc2Spread));
 
-      this.updateOscBankPitch(v.osc1, freq1, spread1, effectiveDrift, audioNow);
-      this.updateOscBankPitch(v.osc2, freq2, spread2, effectiveDrift, audioNow);
+      // Square Wave Pulse Width Modulation (Direct LFO PWM Depth + Mod Matrix PW routing)
+      const pwmSrc1 = (p.osc1.pwmSource ?? 'lfo1') === 'lfo2' ? rawLfo2 : rawLfo1;
+      const pwmSrc2 = (p.osc2.pwmSource ?? 'lfo2') === 'lfo1' ? rawLfo1 : rawLfo2;
+      const pw1Pct =
+        (p.osc1.pulseWidth ?? 50) +
+        pwmSrc1 * ((p.osc1.pwmDepth ?? 0) * 0.44) +
+        modOsc1Pw;
+      const pw2Pct =
+        (p.osc2.pulseWidth ?? 50) +
+        pwmSrc2 * ((p.osc2.pwmDepth ?? 0) * 0.44) +
+        modOsc2Pw;
+      const effPw1 = Math.max(0.05, Math.min(0.95, pw1Pct / 100));
+      const effPw2 = Math.max(0.05, Math.min(0.95, pw2Pct / 100));
+
+      this.updateOscBankPitch(v.osc1, freq1, spread1, effectiveDrift, audioNow, effPw1, isGliding);
+      this.updateOscBankPitch(v.osc2, freq2, spread2, effectiveDrift, audioNow, effPw2, isGliding);
 
       const o1Lvl = Math.max(0, Math.min(1.2, p.osc1.level + modOsc1Level)) * 0.5;
       const o2Lvl = Math.max(0, Math.min(1.2, p.osc2.level + modOsc2Level)) * 0.5;
@@ -1785,6 +2429,16 @@ export class SynthEngine {
       v.panner.pan.setTargetAtTime(finalPan, audioNow, 0.02);
     }
 
+    // Gate analog noise floor strictly by audible voice envelope level (ZERO bleed when envelopes decay to 0!)
+    if (this.globalNoiseGain) {
+      const driftNorm = p.master.analogDrift / 100;
+      const noiseLvl =
+        maxAudibleEnv1 > 0.002
+          ? driftNorm * driftNorm * 0.014 * Math.min(1, maxAudibleEnv1 * 2.5)
+          : 0;
+      this.globalNoiseGain.gain.setTargetAtTime(noiseLvl, audioNow, 0.02);
+    }
+
     this.telemetry.driftCentsOsc1 = displayDrift1;
     this.telemetry.driftCentsOsc2 = displayDrift2;
     for (let i = 0; i < 8; i++) {
@@ -1797,17 +2451,46 @@ export class SynthEngine {
     baseFreq: number,
     spreadPct: number,
     effectiveDrift: number,
-    audioNow: number
+    audioNow: number,
+    pulseWidth = 0.5,
+    isGliding = false
   ): void {
     const spreadNorm = Math.max(0, Math.min(1, spreadPct / 100));
     const spreadCents = spreadNorm * (bank.isUnison ? 66 : 48);
     // 2-Voice Unison detune smoothly scaled by Spread knob (3¢..40¢) + subtle analog drift
     const unisonCents = 2.5 + spreadNorm * 37.5 + effectiveDrift * 4.2;
+    const freqTau = isGliding ? 0.009 : 0.0012;
+
+    if (bank.pwmNode) {
+      const pFreq = bank.pwmNode.parameters.get('frequency');
+      const pPw = bank.pwmNode.parameters.get('pulseWidth');
+      const pDet = bank.pwmNode.parameters.get('unisonCents');
+      const pPan = bank.pwmNode.parameters.get('panWidth');
+      const pDrift = bank.pwmNode.parameters.get('drift');
+      if (pFreq) pFreq.setTargetAtTime(baseFreq, audioNow, freqTau);
+      if (pPw) pPw.value = Math.max(0.05, Math.min(0.95, pulseWidth));
+      if (pDet) pDet.value = unisonCents;
+      if (pPan) pPan.value = 0.14 + spreadNorm * 0.74;
+      if (pDrift) pDrift.value = effectiveDrift;
+      return;
+    }
+
+    // Fallback PeriodicWave PWM when PWM AudioWorklet hasn't initialized yet
+    if (bank.waveform === 'square' && this.pwmFallbackWaves && bank.nodes.length > 0) {
+      const pwStep = Math.max(0, Math.min(32, Math.round(((pulseWidth - 0.05) / 0.9) * 32)));
+      if (pwStep !== bank.lastPwStep) {
+        bank.lastPwStep = pwStep;
+        const wave = this.pwmFallbackWaves[pwStep];
+        for (let i = 0; i < bank.nodes.length; i++) {
+          bank.nodes[i].setPeriodicWave(wave);
+        }
+      }
+    }
 
     for (let i = 0; i < bank.nodes.length; i++) {
       const osc = bank.nodes[i];
-      // Fast 1.2ms de-zipper eliminates audible 60ms pitch swoop on note triggers
-      osc.frequency.setTargetAtTime(baseFreq, audioNow, 0.0012);
+      // Fast 1.2ms de-zipper on hits, silky 9ms interpolation during pitch glide
+      osc.frequency.setTargetAtTime(baseFreq, audioNow, freqTau);
       if (bank.waveform === 'supersaw') {
         const voiceDriftOffset = (i - 2) * effectiveDrift * 2.4;
         const det = bank.ratios[i] * spreadCents + voiceDriftOffset;
@@ -1820,11 +2503,20 @@ export class SynthEngine {
       }
     }
 
-    // Update stereo pan width smoothly with Spread knob for 2-voice Unison & Supersaw
+    for (let i = 0; i < bank.noiseNodes.length; i++) {
+      const src = bank.noiseNodes[i];
+      const det = bank.isUnison ? bank.ratios[i] * (4 + spreadNorm * 40) : 0;
+      const targetRate = this.computeNoisePlaybackRate(bank.noiseType, baseFreq, det);
+      src.playbackRate.setTargetAtTime(targetRate, audioNow, 0.004);
+    }
+
+    // Update stereo pan width smoothly with Spread knob for 2-voice Unison, Supersaw & Stereo Noise
     if (bank.panners.length >= 2) {
       const panWidth =
         bank.waveform === 'supersaw'
           ? (bank.isUnison ? 0.45 + spreadNorm * 0.5 : 0.35 + spreadNorm * 0.4)
+          : bank.waveform === 'noise'
+          ? 0.22 + spreadNorm * 0.72
           : 0.14 + spreadNorm * 0.74;
       bank.panners[0].pan.setTargetAtTime(-panWidth, audioNow, 0.03);
       bank.panners[1].pan.setTargetAtTime(panWidth, audioNow, 0.03);
@@ -1888,9 +2580,16 @@ export class SynthEngine {
     if (this.ctx) {
       const now = this.ctx.currentTime;
       for (const v of [...this.voices]) {
-        if (v.isSeqVoice) {
+        if (v.isSeqVoice && !v.isStopping) {
           v.scheduledRetriggers = [];
-          this.releaseVoice(v, now, Math.min(0.15, this.patch.env1.release));
+          v.scheduledReleases = [];
+          v.heldNotes = [];
+          if (v.startTime > now) {
+            // Cancel lookahead voice that hasn't even started sounding yet
+            this.forceStopVoice(v, now);
+          } else {
+            this.releaseVoice(v, now, Math.min(0.15, this.patch.env1.release));
+          }
         }
       }
     }
@@ -1950,18 +2649,40 @@ export class SynthEngine {
     const subDur = baseStepDur / ratchets;
     const rel = Math.max(0.012, this.patch.env1.release);
 
+    // Look ahead to the next deterministic step: if it has Slide enabled, hold this step seamlessly
+    // into the slide step (true TB-303 legato slide without prematurely cutting off or bleeding!).
+    const nextStepIdx = this.peekNextStepIndex(pattern);
+    const nextStep = nextStepIdx >= 0 ? pattern.steps[nextStepIdx] : undefined;
+    const nextStepSlides = Boolean(
+      nextStep && nextStep.active && nextStep.slide && nextStep.probability >= 100
+    );
+
+    const prevHeldId = this.seqLastHeldVoiceId;
+    this.seqLastHeldVoiceId = null;
+
     for (let r = 0; r < ratchets; r++) {
       const trigTime = actualTime + r * subDur;
-      const isTiedTail = step.tie && r === ratchets - 1;
-      const gateLen = isTiedTail ? subDur * 1.08 : subDur * Math.max(0.12, step.gate);
+      const isTiedTail = (step.tie || nextStepSlides) && r === ratchets - 1;
+      const gateLen = isTiedTail ? subDur * 1.08 : subDur * Math.min(0.96, Math.max(0.12, step.gate));
 
+      // Temporarily restore prevHeldId during r === 0 so noteOn can seamlessly reuse it for Slide/Legato/Mono
+      if (r === 0) {
+        this.seqLastHeldVoiceId = prevHeldId;
+      }
       const voiceId = this.noteOn(finalNote, step.velocity, {
         time: trigTime,
         isSeqVoice: true,
         slide: step.slide && r === 0,
+        slideTime: step.slideTime ?? DEFAULT_STEP_SLIDE_TIME,
         accent: step.accent,
         cutoffLockOffset: step.cutoffOffset,
       });
+
+      // Guarantee any previously tied sequencer voice that was NOT reused (e.g. Poly mode non-slide step)
+      // receives an exact note-off at this step's trigger time so it NEVER hangs!
+      if (r === 0 && prevHeldId !== null && prevHeldId !== voiceId) {
+        this.releaseVoiceById(prevHeldId, trigTime);
+      }
 
       if (!isTiedTail) {
         // Schedule sample-accurate release directly in Web Audio (no delayed setTimeout jitter!)
@@ -1974,6 +2695,25 @@ export class SynthEngine {
       } else {
         this.seqLastHeldVoiceId = voiceId;
       }
+    }
+  }
+
+  private peekNextStepIndex(pattern: SequencerPattern): number {
+    const len = Math.max(1, Math.min(16, pattern.length));
+    if (len === 1) return 0;
+    switch (pattern.direction) {
+      case 'forward':
+        return (this.seqStepCursor + 1) % len;
+      case 'reverse':
+        return (this.seqStepCursor - 1 + len) % len;
+      case 'pendulum': {
+        let next = this.seqStepCursor + this.seqPendulumDir;
+        if (next >= len) next = len - 2;
+        else if (next < 0) next = 1;
+        return Math.max(0, Math.min(len - 1, next));
+      }
+      default:
+        return -1;
     }
   }
 
@@ -2021,6 +2761,7 @@ export class SynthEngine {
       this.modInterval = null;
     }
     this.filterPool = [];
+    this.pwmOscPool = [];
     if (this.ctx) {
       this.ctx.close();
       this.ctx = null;

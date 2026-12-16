@@ -6,18 +6,22 @@ import {
   Play,
   RotateCcw,
   Save,
+  Sparkles,
   Square,
+  Star,
   Trash2,
 } from 'lucide-react';
 import { SynthEngine } from './audio/SynthEngine';
 import { nativeBridge } from './audio/nativeBridge';
 import { generateCoherentPresetName } from './audio/presetNameLibrary';
 import {
+  applyRandomSlideTimesToPattern,
   DEFAULT_PATTERN,
   FACTORY_PRESETS,
   INIT_PATCH,
   PRESET_CATEGORIES,
 } from './audio/presets';
+import { generateRandomSound } from './audio/soundGenerator';
 import { Preset, SequencerPattern, SynthPatch } from './audio/types';
 import { DriftAndRingModModule } from './components/DriftAndRingModModule';
 import { EnvelopeModule, PitchEnvelopeModule } from './components/EnvelopeModule';
@@ -30,14 +34,30 @@ import { SKIN_LIST, SKIN_THEMES, SkinId, SkinProvider } from './components/SkinC
 
 type ViewSection = 'synth' | 'seq-matrix';
 
+// Locked iPad Landscape hardware faceplate geometry (1140×830 = 1.3735:1 — authentic iPad landscape)
+const DESIGN_W = 1140;
+const DESIGN_H = 830;
+
 const STORAGE_PRESETS_KEY = 'vela_analog_user_presets_v1';
+const STORAGE_FAVORITES_KEY = 'mathmatrix_favorite_presets_v1';
 const STORAGE_BANKS_KEY = 'vela_analog_seq_banks_v1';
 const STORAGE_SKIN_KEY = 'mathmatrix_skin_v1';
+
+function loadFavoriteIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_FAVORITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === 'string') : [];
+  } catch {
+    return [];
+  }
+}
 
 function loadInitialSkin(): SkinId {
   try {
     const raw = localStorage.getItem(STORAGE_SKIN_KEY);
-    if (raw === 'latte' || raw === 'obsidian' || raw === 'atelier') {
+    if (raw === 'latte' || raw === 'obsidian' || raw === 'atelier' || raw === 'crimson') {
       return raw;
     }
   } catch {
@@ -102,14 +122,29 @@ function migrateLegacyPreset(raw: Preset): Preset {
     ...raw,
     patch: {
       ...raw.patch,
-      osc1: { ...raw.patch.osc1, unison: Boolean(raw.patch.osc1?.unison) },
-      osc2: { ...raw.patch.osc2, unison: Boolean(raw.patch.osc2?.unison) },
+      osc1: {
+        ...raw.patch.osc1,
+        unison: Boolean(raw.patch.osc1?.unison),
+        noiseType: raw.patch.osc1?.noiseType ?? 'white',
+        pulseWidth: typeof raw.patch.osc1?.pulseWidth === 'number' ? raw.patch.osc1.pulseWidth : 50,
+        pwmDepth: typeof raw.patch.osc1?.pwmDepth === 'number' ? raw.patch.osc1.pwmDepth : 0,
+        pwmSource: raw.patch.osc1?.pwmSource ?? 'lfo1',
+      },
+      osc2: {
+        ...raw.patch.osc2,
+        unison: Boolean(raw.patch.osc2?.unison),
+        noiseType: raw.patch.osc2?.noiseType ?? 'white',
+        pulseWidth: typeof raw.patch.osc2?.pulseWidth === 'number' ? raw.patch.osc2.pulseWidth : 50,
+        pwmDepth: typeof raw.patch.osc2?.pwmDepth === 'number' ? raw.patch.osc2.pwmDepth : 0,
+        pwmSource: raw.patch.osc2?.pwmSource ?? 'lfo2',
+      },
       env1: { ...raw.patch.env1, legato: Boolean(raw.patch.env1?.legato) },
       env2: { ...raw.patch.env2, legato: Boolean(raw.patch.env2?.legato) },
       pitchEnv: { ...raw.patch.pitchEnv, legato: Boolean(raw.patch.pitchEnv?.legato) },
       master: {
         ...raw.patch.master,
         legato: Boolean(raw.patch.master?.legato),
+        glideCurve: 'exp',
       },
       filter: {
         ...raw.patch.filter,
@@ -118,6 +153,9 @@ function migrateLegacyPreset(raw: Preset): Preset {
         resonance,
       },
     },
+    pattern: raw.pattern
+      ? applyRandomSlideTimesToPattern(raw.pattern, raw.id || raw.name || 'user-preset', true)
+      : undefined,
   };
 }
 
@@ -138,7 +176,9 @@ function loadInitialBanks(): SequencerPattern[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length === 4) {
-        return parsed;
+        return parsed.map((pat, idx) =>
+          applyRandomSlideTimesToPattern(pat, `saved-bank-${idx}`, true)
+        );
       }
     }
   } catch {
@@ -155,8 +195,10 @@ function loadInitialBanks(): SequencerPattern[] {
 export default function App() {
   const [skin, setSkin] = useState<SkinId>(() => loadInitialSkin());
   const [userPresets, setUserPresets] = useState<Preset[]>(() => loadUserPresets());
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() => loadFavoriteIds());
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [selectedPresetId, setSelectedPresetId] = useState<string>(FACTORY_PRESETS[0].id);
+  const [generatedPresetLabel, setGeneratedPresetLabel] = useState<string | null>(null);
   const [patch, setPatch] = useState<SynthPatch>(() => cloneData(FACTORY_PRESETS[0].patch));
   const [view, setView] = useState<ViewSection>('synth');
 
@@ -168,6 +210,15 @@ export default function App() {
       // ignore
     }
   }, [skin]);
+
+  // Persist favorite preset IDs
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_FAVORITES_KEY, JSON.stringify(favoriteIds));
+    } catch {
+      // ignore
+    }
+  }, [favoriteIds]);
 
   // Sequencer state (4 banks A-D) & DAW / Host Sync
   const [bpm, setBpm] = useState<number>(FACTORY_PRESETS[0].bpm ?? 118);
@@ -194,22 +245,35 @@ export default function App() {
   const viewRef = useRef<ViewSection>(view);
   viewRef.current = view;
 
-  // Measure Synthesizer deck height so Sequencer & Mod Matrix matches it to the exact pixel
-  const synthDeckRef = useRef<HTMLDivElement | null>(null);
-  const [synthDeckHeight, setSynthDeckHeight] = useState<number>(0);
+  // Proportional locked iPad aspect-ratio scaling (identical across VST3, AU, iPad, and Browser)
+  const isNative = nativeBridge.isNativePlugin();
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const [uiScale, setUiScale] = useState<number>(() => {
+    if (typeof window === 'undefined') return 1;
+    const pad = isNative ? 0 : 16;
+    return Math.max(0.25, Math.min((window.innerWidth - pad) / DESIGN_W, (window.innerHeight - pad) / DESIGN_H));
+  });
 
   useEffect(() => {
-    const el = synthDeckRef.current;
-    if (!el || view !== 'synth') return;
-    const updateHeight = () => {
-      const h = Math.round(el.getBoundingClientRect().height);
-      if (h > 200) setSynthDeckHeight(h);
+    const el = viewportRef.current;
+    const pad = isNative ? 0 : 16;
+    const recalc = () => {
+      const w = el ? el.clientWidth : window.innerWidth;
+      const h = el ? el.clientHeight : window.innerHeight;
+      if (w > 0 && h > 0) {
+        const nextScale = Math.max(0.25, Math.min((w - pad) / DESIGN_W, (h - pad) / DESIGN_H));
+        setUiScale((prev) => (Math.abs(prev - nextScale) > 0.0005 ? nextScale : prev));
+      }
     };
-    updateHeight();
-    const ro = new ResizeObserver(updateHeight);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [view]);
+    recalc();
+    const ro = el ? new ResizeObserver(recalc) : null;
+    if (el && ro) ro.observe(el);
+    window.addEventListener('resize', recalc);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', recalc);
+    };
+  }, [isNative]);
 
   // Preset Save UI state
   const [showSavePrompt, setShowSavePrompt] = useState<boolean>(false);
@@ -372,11 +436,27 @@ export default function App() {
       }
     };
 
+    const releaseAllQwerty = () => {
+      if (pressedKeysRef.current.size === 0) return;
+      for (const midi of pressedKeysRef.current.values()) {
+        engine.noteOff(midi);
+      }
+      pressedKeysRef.current.clear();
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) releaseAllQwerty();
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', releaseAllQwerty);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', releaseAllQwerty);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [engine, handleTogglePlay]);
 
@@ -516,27 +596,47 @@ export default function App() {
     };
   }, [engine]);
 
-  // Stable memoized patch updaters to minimize child re-renders
-  const setOsc1 = useCallback((osc1: SynthPatch['osc1']) => setPatch((p) => ({ ...p, osc1 })), []);
-  const setOsc2 = useCallback((osc2: SynthPatch['osc2']) => setPatch((p) => ({ ...p, osc2 })), []);
-  const setMaster = useCallback(
-    (master: SynthPatch['master']) => setPatch((p) => ({ ...p, master })),
+  // Stable functional patch updaters — 100% immune to stale closures when moving multiple knobs/buttons rapidly
+  const setOsc1 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['osc1']>>>(
+    (next) => setPatch((p) => ({ ...p, osc1: typeof next === 'function' ? next(p.osc1) : next })),
     []
   );
-  const setLfo1 = useCallback((lfo1: SynthPatch['lfo1']) => setPatch((p) => ({ ...p, lfo1 })), []);
-  const setLfo2 = useCallback((lfo2: SynthPatch['lfo2']) => setPatch((p) => ({ ...p, lfo2 })), []);
-  const setFilter = useCallback(
-    (filter: SynthPatch['filter']) => setPatch((p) => ({ ...p, filter })),
+  const setOsc2 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['osc2']>>>(
+    (next) => setPatch((p) => ({ ...p, osc2: typeof next === 'function' ? next(p.osc2) : next })),
     []
   );
-  const setEnv1 = useCallback((env1: SynthPatch['env1']) => setPatch((p) => ({ ...p, env1 })), []);
-  const setEnv2 = useCallback((env2: SynthPatch['env2']) => setPatch((p) => ({ ...p, env2 })), []);
-  const setPitchEnv = useCallback(
-    (pitchEnv: SynthPatch['pitchEnv']) => setPatch((p) => ({ ...p, pitchEnv })),
+  const setMaster = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['master']>>>(
+    (next) => setPatch((p) => ({ ...p, master: typeof next === 'function' ? next(p.master) : next })),
     []
   );
-  const setModMatrix = useCallback(
-    (modMatrix: SynthPatch['modMatrix']) => setPatch((p) => ({ ...p, modMatrix })),
+  const setLfo1 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['lfo1']>>>(
+    (next) => setPatch((p) => ({ ...p, lfo1: typeof next === 'function' ? next(p.lfo1) : next })),
+    []
+  );
+  const setLfo2 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['lfo2']>>>(
+    (next) => setPatch((p) => ({ ...p, lfo2: typeof next === 'function' ? next(p.lfo2) : next })),
+    []
+  );
+  const setFilter = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['filter']>>>(
+    (next) => setPatch((p) => ({ ...p, filter: typeof next === 'function' ? next(p.filter) : next })),
+    []
+  );
+  const setEnv1 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['env1']>>>(
+    (next) => setPatch((p) => ({ ...p, env1: typeof next === 'function' ? next(p.env1) : next })),
+    []
+  );
+  const setEnv2 = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['env2']>>>(
+    (next) => setPatch((p) => ({ ...p, env2: typeof next === 'function' ? next(p.env2) : next })),
+    []
+  );
+  const setPitchEnv = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['pitchEnv']>>>(
+    (next) =>
+      setPatch((p) => ({ ...p, pitchEnv: typeof next === 'function' ? next(p.pitchEnv) : next })),
+    []
+  );
+  const setModMatrix = useCallback<React.Dispatch<React.SetStateAction<SynthPatch['modMatrix']>>>(
+    (next) =>
+      setPatch((p) => ({ ...p, modMatrix: typeof next === 'function' ? next(p.modMatrix) : next })),
     []
   );
 
@@ -551,12 +651,24 @@ export default function App() {
     return map;
   }, [allPresets]);
 
+  const favoriteSet = useMemo(() => new Set(favoriteIds), [favoriteIds]);
+
+  const favoritePresets = useMemo(() => {
+    const list: Preset[] = [];
+    for (const id of favoriteIds) {
+      const p = presetById.get(id);
+      if (p) list.push(p);
+    }
+    return list;
+  }, [favoriteIds, presetById]);
+
   const existingPresetNameSet = useMemo(
     () => new Set(allPresets.map((p) => p.name.toLowerCase())),
     [allPresets]
   );
 
   const currentPreset = presetById.get(selectedPresetId);
+  const isCurrentFavorite = Boolean(currentPreset && favoriteSet.has(currentPreset.id));
 
   const categoryCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -575,24 +687,35 @@ export default function App() {
 
   const filteredFactoryItems = useMemo(() => {
     if (selectedCategory === 'ALL') return numberedFactoryPresets;
-    if (selectedCategory === 'USER') return [];
+    if (selectedCategory === 'USER' || selectedCategory === 'FAVORITES') return [];
     return numberedFactoryPresets.filter((item) => item.preset.category === selectedCategory);
   }, [numberedFactoryPresets, selectedCategory]);
 
   const navigablePresets = useMemo(() => {
+    if (selectedCategory === 'FAVORITES') return favoritePresets;
     if (selectedCategory === 'USER') return userPresets;
     if (selectedCategory === 'ALL') return allPresets;
     return filteredFactoryItems.map((item) => item.preset);
-  }, [selectedCategory, userPresets, allPresets, filteredFactoryItems]);
+  }, [selectedCategory, favoritePresets, userPresets, allPresets, filteredFactoryItems]);
+
+  const silenceAllNotes = () => {
+    pressedKeysRef.current.clear();
+    engine.flushForPresetChange();
+  };
 
   const handleSelectPreset = (presetId: string) => {
+    if (presetId === '__generated__') return;
     if (presetId === 'init-patch') {
+      silenceAllNotes();
+      setGeneratedPresetLabel(null);
       setSelectedPresetId('init-patch');
       setPatch(cloneData(INIT_PATCH));
       return;
     }
     const found = presetById.get(presetId);
     if (!found) return;
+    silenceAllNotes();
+    setGeneratedPresetLabel(null);
     setSelectedPresetId(found.id);
     setPatch(cloneData(found.patch));
     if (found.bpm) setBpm(found.bpm);
@@ -603,9 +726,27 @@ export default function App() {
     }
   };
 
+  const handleGenerateSound = () => {
+    silenceAllNotes();
+    const generated = generateRandomSound();
+    setPatch(cloneData(generated.patch));
+    setBpm(generated.bpm);
+    setBanks((prev) =>
+      prev.map((b, i) => (i === activeBank ? cloneData(generated.pattern) : b))
+    );
+    setGeneratedPresetLabel(`${generated.typeLabel} · ${generated.name}`);
+    setSelectedPresetId('__generated__');
+  };
+
   const handleSelectCategory = (nextCat: string) => {
     setSelectedCategory(nextCat);
     if (nextCat === 'ALL') return;
+    if (nextCat === 'FAVORITES') {
+      if (favoritePresets.length > 0 && !favoriteSet.has(selectedPresetId)) {
+        handleSelectPreset(favoritePresets[0].id);
+      }
+      return;
+    }
     if (nextCat === 'USER') {
       if (userPresets.length > 0 && !currentPreset?.isUser) {
         handleSelectPreset(userPresets[0].id);
@@ -615,6 +756,22 @@ export default function App() {
     const firstInCat = FACTORY_PRESETS.find((p) => p.category === nextCat);
     if (firstInCat && currentPreset?.category !== nextCat) {
       handleSelectPreset(firstInCat.id);
+    }
+  };
+
+  const handleToggleFavoriteCurrent = () => {
+    if (!currentPreset) return;
+    const id = currentPreset.id;
+    setFavoriteIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [id, ...prev]
+    );
+  };
+
+  const handleToggleFavoritesBank = () => {
+    if (selectedCategory === 'FAVORITES') {
+      setSelectedCategory('ALL');
+    } else {
+      handleSelectCategory('FAVORITES');
     }
   };
 
@@ -646,7 +803,11 @@ export default function App() {
   };
 
   const handleOpenSavePrompt = () => {
-    setSaveName(generateCoherentPresetName(patch, existingPresetNameSet, false));
+    setSaveName(
+      generatedPresetLabel
+        ? generatedPresetLabel.replace(/^[^·]+·\s*/, '')
+        : generateCoherentPresetName(patch, existingPresetNameSet, false)
+    );
     setShowSavePrompt(true);
   };
 
@@ -669,6 +830,7 @@ export default function App() {
     };
     const nextUser = [...userPresets, newPreset];
     setUserPresets(nextUser);
+    setGeneratedPresetLabel(null);
     setSelectedPresetId(newPreset.id);
     setSaveName('');
     setShowSavePrompt(false);
@@ -681,11 +843,14 @@ export default function App() {
 
   const handleDeleteUserPreset = () => {
     if (!currentPreset?.isUser) return;
-    const nextUser = userPresets.filter((p) => p.id !== currentPreset.id);
+    const deletedId = currentPreset.id;
+    const nextUser = userPresets.filter((p) => p.id !== deletedId);
     setUserPresets(nextUser);
+    setFavoriteIds((prev) => prev.filter((id) => id !== deletedId));
     if (selectedCategory === 'USER' && nextUser.length === 0) {
       setSelectedCategory('ALL');
     }
+    silenceAllNotes();
     setSelectedPresetId(FACTORY_PRESETS[0].id);
     setPatch(cloneData(FACTORY_PRESETS[0].patch));
     try {
@@ -696,13 +861,20 @@ export default function App() {
   };
 
   const handleResetInit = () => {
+    silenceAllNotes();
     setSelectedPresetId('init-patch');
     setPatch(cloneData(INIT_PATCH));
   };
 
-  const handleCurrentPatternChange = useCallback(
-    (nextPattern: SequencerPattern) => {
-      setBanks((prev) => prev.map((b, i) => (i === activeBank ? nextPattern : b)));
+  const handleCurrentPatternChange = useCallback<
+    React.Dispatch<React.SetStateAction<SequencerPattern>>
+  >(
+    (nextPattern) => {
+      setBanks((prev) =>
+        prev.map((b, i) =>
+          i === activeBank ? (typeof nextPattern === 'function' ? nextPattern(b) : nextPattern) : b
+        )
+      );
     },
     [activeBank]
   );
@@ -717,29 +889,41 @@ export default function App() {
 
   const skinOptionBg =
     skin === 'obsidian'
-      ? 'bg-[#12100d] text-[#f5ecd9]'
-      : skin === 'atelier'
-        ? 'bg-[#0e1b2d] text-[#e6f0ff]'
-        : 'bg-[#152128] text-[#eaf5fa]';
+      ? 'bg-[#140e10] text-[#f5e4e6]'
+      : skin === 'crimson'
+        ? 'bg-[#2a070b] text-[#ffffff]'
+        : skin === 'atelier'
+          ? 'bg-[#0e1b2d] text-[#e6f0ff]'
+          : 'bg-[#152128] text-[#eaf5fa]';
 
   return (
     <SkinProvider skin={skin}>
       <div
+        ref={viewportRef}
         data-skin={skin}
-        className="studio-desk min-h-screen flex flex-col justify-center p-2 sm:p-3 lg:p-4 transition-colors duration-300"
+        className="studio-desk fixed inset-0 overflow-hidden flex items-center justify-center transition-colors duration-300"
       >
-        {/* Physical Hardware Desktop Synthesizer Unit (Screwless Clean Monoblock Faceplate) */}
-        <div className="max-w-[1380px] w-full mx-auto flex items-stretch rounded-xl overflow-hidden hw-unit-shadow">
+        {/* Locked iPad Landscape Hardware Unit (1140×780 scaled proportionally to fit VST3 / AU / iPad / Browser) */}
+        <div
+          style={{
+            width: DESIGN_W,
+            height: DESIGN_H,
+            transform: `scale(${uiScale})`,
+            transformOrigin: 'center center',
+            flexShrink: 0,
+          }}
+          className={`flex items-stretch overflow-hidden ${isNative ? '' : 'rounded-xl hw-unit-shadow'}`}
+        >
           {/* Left End-Cap / Side Cheek */}
-          <div className="hidden sm:block w-3.5 lg:w-4.5 hw-wood-cheek shrink-0 border-r border-black/70" />
+          <div className="w-3.5 hw-wood-cheek shrink-0 border-r border-black/70" />
 
           {/* Central Hardware Faceplate */}
           <div className="hw-chassis flex-1 min-w-0 flex flex-col relative">
             {/* Top Bar: [Probabil Audio (small) · MATHMATRIX (shifted right)] — [2 Tabs] — [Play/Stop CTA] */}
-            <header className="hw-header shrink-0 px-4 sm:px-6 h-12 flex items-center justify-between gap-4">
-              <div className="flex items-center gap-3.5 sm:gap-5 shrink-0">
+            <header className="hw-header shrink-0 px-4 h-11 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-4 shrink-0">
                 {/* Small Refined Studio Brand Mark on the Left */}
-                <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-[10.5px] font-semibold uppercase tracking-[0.18em] hw-text-muted whitespace-nowrap select-none">
+                <span className="inline-flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-[0.18em] hw-text-muted whitespace-nowrap select-none">
                   <span
                     className="w-1.5 h-1.5 rounded-full shrink-0"
                     style={{ backgroundColor: SKIN_THEMES[skin].swatchAccent }}
@@ -754,41 +938,56 @@ export default function App() {
                     e.preventDefault();
                     setView('synth');
                   }}
-                  className="hw-brand-plate px-2.5 py-0.5 rounded-[4px] text-xs sm:text-sm font-bold tracking-wider whitespace-nowrap shrink-0 ml-1 sm:ml-2"
+                  className="hw-brand-plate px-2.5 py-0.5 rounded-[4px] text-sm font-bold tracking-wider whitespace-nowrap shrink-0 ml-2"
                 >
                   MATHMATRIX
                 </a>
               </div>
 
-              {/* Framed Hardware Mode Selector Buttons */}
-              <nav
-                aria-label="Workspace mode"
-                className="hw-well flex items-center gap-1 p-1 rounded-[7px]"
-              >
-                {NAV_TABS.map((item) => {
-                  const isActive = view === item.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      aria-pressed={isActive}
-                      onClick={() => setView(item.id)}
-                      className={`inline-flex items-center gap-2 px-3 sm:px-3.5 py-1 rounded-[5px] text-[11px] sm:text-xs font-semibold tracking-wide transition-all whitespace-nowrap shrink-0 ${
-                        isActive ? 'hw-btn-blue' : 'hw-btn hover:text-white'
-                      }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full transition-all ${
-                          isActive
-                            ? 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]'
-                            : 'bg-black/45 shadow-[inset_0_1px_1px_rgba(0,0,0,0.75)]'
+              {/* Framed Hardware Mode Selector Buttons + Generate Sound Action */}
+              <div className="flex items-center gap-2 shrink-0">
+                <nav
+                  aria-label="Workspace mode"
+                  className="hw-well flex items-center gap-1 p-1 rounded-[7px]"
+                >
+                  {NAV_TABS.map((item) => {
+                    const isActive = view === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-pressed={isActive}
+                        onClick={() => setView(item.id)}
+                        className={`inline-flex items-center gap-2 px-3.5 py-1 rounded-[5px] text-xs font-semibold tracking-wide transition-all whitespace-nowrap shrink-0 ${
+                          isActive ? 'hw-btn-blue' : 'hw-btn hover:text-white'
                         }`}
-                      />
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </nav>
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full transition-all ${
+                            isActive
+                              ? 'bg-white shadow-[0_0_6px_rgba(255,255,255,0.95)]'
+                              : 'bg-black/45 shadow-[inset_0_1px_1px_rgba(0,0,0,0.75)]'
+                          }`}
+                        />
+                        {item.label}
+                      </button>
+                    );
+                  })}
+                </nav>
+
+                <button
+                  type="button"
+                  onClick={handleGenerateSound}
+                  title="Generate a random Lead, Pad, Bass, Drum, Percussion or Arp sound"
+                  className="hw-btn inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[5px] text-xs font-semibold tracking-wide transition-all whitespace-nowrap shrink-0 hover:text-white"
+                >
+                  <Sparkles
+                    className="w-3.5 h-3.5 shrink-0"
+                    style={{ color: SKIN_THEMES[skin].swatchAccent }}
+                  />
+                  Generate Sound
+                </button>
+              </div>
 
               <div className="flex items-center shrink-0">
                 <button
@@ -813,34 +1012,59 @@ export default function App() {
               </div>
             </header>
 
-            {/* Compact Preset Browser (1,100 Experimental Presets), Save, Init, Tempo & Hardware Skin Strip */}
-            <div className="hw-strip shrink-0 px-3 sm:px-5 py-1.5 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <label htmlFor="preset-category" className="text-[11px] font-semibold hw-text-muted">
+            {/* Compact Preset Browser (3,500 Presets + User + Favorites), Save, Init, Tempo & 4-Skin Selector Strip */}
+            <div className="hw-strip shrink-0 px-3 py-1.5 flex items-center justify-between gap-1.5 flex-nowrap">
+              <div className="flex items-center gap-1 flex-nowrap min-w-0">
+                <label htmlFor="preset-category" className="text-[10.5px] font-semibold hw-text-muted shrink-0">
                   Bank
                 </label>
                 <select
                   id="preset-category"
                   value={selectedCategory}
                   onChange={(e) => handleSelectCategory(e.target.value)}
-                  className="h-7 max-w-[175px] px-2 rounded hw-glass-screen text-[11px] font-mono hw-screen-text focus:outline-none"
+                  className="h-7 w-[134px] px-1.5 rounded hw-glass-screen text-[10.5px] font-mono hw-screen-text focus:outline-none shrink-0"
                 >
                   <option value="ALL" className={skinOptionBg}>
                     All ({FACTORY_PRESETS.length})
+                  </option>
+                  <option value="FAVORITES" className={skinOptionBg}>
+                    ★ Favorites ({favoritePresets.length})
+                  </option>
+                  <option value="USER" className={skinOptionBg}>
+                    User ({userPresets.length})
                   </option>
                   {PRESET_CATEGORIES.map((cat) => (
                     <option key={cat} value={cat} className={skinOptionBg}>
                       {cat} ({categoryCounts.get(cat) ?? 0})
                     </option>
                   ))}
-                  {userPresets.length > 0 && (
-                    <option value="USER" className={skinOptionBg}>
-                      User ({userPresets.length})
-                    </option>
-                  )}
                 </select>
 
-                <div className="flex items-center gap-1">
+                {/* One-click Favorites Bank Quick Filter */}
+                <button
+                  type="button"
+                  onClick={handleToggleFavoritesBank}
+                  aria-pressed={selectedCategory === 'FAVORITES'}
+                  title={
+                    selectedCategory === 'FAVORITES'
+                      ? 'Showing Favorites bank — click to show All presets'
+                      : `Jump straight to Favorites bank (${favoritePresets.length})`
+                  }
+                  className={`inline-flex items-center gap-1 h-7 px-1.5 rounded text-[10px] font-mono font-semibold transition-all whitespace-nowrap shrink-0 ${
+                    selectedCategory === 'FAVORITES' ? 'hw-btn-green' : 'hw-btn'
+                  }`}
+                >
+                  <Star
+                    className={`w-3 h-3 ${
+                      selectedCategory === 'FAVORITES' || favoritePresets.length > 0
+                        ? 'fill-current text-amber-300'
+                        : 'opacity-75'
+                    }`}
+                  />
+                  <span>{favoritePresets.length}</span>
+                </button>
+
+                <div className="flex items-center gap-0.5 shrink-0">
                   <button
                     type="button"
                     onClick={() => handleStepPreset(-1)}
@@ -855,32 +1079,63 @@ export default function App() {
                     aria-label="Preset"
                     value={selectedPresetId}
                     onChange={(e) => handleSelectPreset(e.target.value)}
-                    className="h-7 min-w-[200px] sm:min-w-[240px] px-2 rounded hw-glass-screen text-xs font-mono hw-screen-text focus:outline-none"
+                    className="h-7 w-[184px] px-1.5 rounded hw-glass-screen text-[11px] font-mono hw-screen-text focus:outline-none"
                   >
                     <option value="init-patch" className={skinOptionBg}>
                       INIT · Clean Patch
                     </option>
+                    {selectedPresetId === '__generated__' && generatedPresetLabel && (
+                      <option value="__generated__" className={skinOptionBg}>
+                        ✦ GEN · {generatedPresetLabel}
+                      </option>
+                    )}
+                    {selectedCategory === 'FAVORITES' &&
+                      (favoritePresets.length > 0 ? (
+                        favoritePresets.map((p) => (
+                          <option key={p.id} value={p.id} className={skinOptionBg}>
+                            ★ {p.isUser ? 'USR · ' : ''}
+                            {p.name}
+                          </option>
+                        ))
+                      ) : (
+                        <option disabled value="__empty_fav__" className={skinOptionBg}>
+                          No favorites yet — click ☆
+                        </option>
+                      ))}
+                    {selectedCategory === 'USER' &&
+                      (userPresets.length > 0 ? (
+                        userPresets.map((p) => (
+                          <option key={p.id} value={p.id} className={skinOptionBg}>
+                            {favoriteSet.has(p.id) ? '★ ' : ''}USR · {p.name}
+                          </option>
+                        ))
+                      ) : (
+                        <option disabled value="__empty_usr__" className={skinOptionBg}>
+                          No user presets — click Save
+                        </option>
+                      ))}
                     {filteredFactoryItems.map(({ preset, number }) => (
                       <option key={preset.id} value={preset.id} className={skinOptionBg}>
+                        {favoriteSet.has(preset.id) ? '★ ' : ''}
                         {number} · {preset.name}
                       </option>
                     ))}
-                    {userPresets.length > 0 &&
-                      (selectedCategory === 'ALL' || selectedCategory === 'USER') && (
-                        <optgroup label="User Presets" className={skinOptionBg}>
-                          {userPresets.map((p) => (
-                            <option key={p.id} value={p.id} className={skinOptionBg}>
-                              USR · {p.name}
-                            </option>
-                          ))}
-                        </optgroup>
-                      )}
+                    {userPresets.length > 0 && selectedCategory === 'ALL' && (
+                      <optgroup label="User Presets" className={skinOptionBg}>
+                        {userPresets.map((p) => (
+                          <option key={p.id} value={p.id} className={skinOptionBg}>
+                            {favoriteSet.has(p.id) ? '★ ' : ''}USR · {p.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                     {currentPreset &&
                       selectedCategory !== 'ALL' &&
                       selectedCategory !== 'USER' &&
+                      selectedCategory !== 'FAVORITES' &&
                       currentPreset.category !== selectedCategory && (
                         <option value={currentPreset.id} className={skinOptionBg}>
-                          ★ · {currentPreset.name}
+                          • {currentPreset.name}
                         </option>
                       )}
                   </select>
@@ -895,10 +1150,37 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={handleToggleFavoriteCurrent}
+                    disabled={!currentPreset}
+                    aria-pressed={isCurrentFavorite}
+                    title={
+                      !currentPreset
+                        ? 'Save or select a preset to add it to Favorites'
+                        : isCurrentFavorite
+                          ? 'Remove from Favorites'
+                          : 'Add current sound to Favorites'
+                    }
+                    aria-label={isCurrentFavorite ? 'Remove from Favorites' : 'Add to Favorites'}
+                    className={`inline-flex items-center justify-center h-7 w-7 rounded transition-all ${
+                      !currentPreset
+                        ? 'hw-btn opacity-45 cursor-not-allowed'
+                        : isCurrentFavorite
+                          ? 'hw-btn-blue'
+                          : 'hw-btn hover:text-white'
+                    }`}
+                  >
+                    <Star
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        isCurrentFavorite ? 'fill-amber-300 text-amber-300 scale-110' : ''
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleRandomPreset}
-                    title="Random experimental preset"
-                    aria-label="Random experimental preset"
-                    className="hw-btn inline-flex items-center justify-center h-7 w-7 rounded hover:text-white"
+                    title="Random preset from active bank"
+                    aria-label="Random preset"
+                    className="hw-btn inline-flex items-center justify-center h-7 w-6 rounded hover:text-white"
                   >
                     <Dices className="w-3.5 h-3.5" />
                   </button>
@@ -912,36 +1194,36 @@ export default function App() {
                       placeholder="Two-word preset name..."
                       value={saveName}
                       onChange={(e) => setSaveName(e.target.value)}
-                      className="h-7 w-40 px-2 rounded hw-glass-screen text-xs hw-screen-text placeholder:opacity-60 focus:outline-none"
+                      className="h-7 w-36 px-2 rounded hw-glass-screen text-xs hw-screen-text placeholder:opacity-60 focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={handleRollSaveName}
                       title="Generate another coherent 2-word name (10,240 combinations)"
                       aria-label="Generate another preset name"
-                      className="hw-btn inline-flex items-center justify-center h-7 w-7 rounded hover:text-white"
+                      className="hw-btn inline-flex items-center justify-center h-7 w-6 rounded hover:text-white"
                     >
                       <Dices className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="submit"
-                      className="hw-btn-green h-7 px-2.5 rounded text-[11px] font-semibold whitespace-nowrap"
+                      className="hw-btn-green h-7 px-2 rounded text-[11px] font-semibold whitespace-nowrap"
                     >
                       Save
                     </button>
                     <button
                       type="button"
                       onClick={() => setShowSavePrompt(false)}
-                      className="hw-btn h-7 px-2 rounded text-[11px]"
+                      className="hw-btn h-7 px-1.5 rounded text-[11px]"
                     >
-                      Cancel
+                      ×
                     </button>
                   </form>
                 ) : (
                   <button
                     type="button"
                     onClick={handleOpenSavePrompt}
-                    className="hw-btn inline-flex items-center gap-1 h-7 px-2.5 rounded text-[11px] font-medium whitespace-nowrap"
+                    className="hw-btn inline-flex items-center gap-1 h-7 px-2 rounded text-[11px] font-medium whitespace-nowrap"
                   >
                     <Save className="w-3 h-3" />
                     Save
@@ -953,7 +1235,7 @@ export default function App() {
                     type="button"
                     onClick={handleDeleteUserPreset}
                     title="Delete user preset"
-                    className="hw-btn inline-flex items-center h-7 px-2 rounded text-xs"
+                    className="hw-btn inline-flex items-center h-7 px-1.5 rounded text-xs"
                   >
                     <Trash2 className="w-3 h-3" />
                   </button>
@@ -969,9 +1251,9 @@ export default function App() {
                 </button>
 
                 {/* Tempo (BPM) positioned directly to the right of Init */}
-                <div className="flex items-center gap-1.5 h-7 px-2.5 rounded hw-glass-screen ml-0.5">
+                <div className="flex items-center gap-1 h-7 px-2 rounded hw-glass-screen">
                   <label htmlFor="header-bpm" className="text-[10px] font-medium hw-screen-dim">
-                    Tempo
+                    BPM
                   </label>
                   <input
                     id="header-bpm"
@@ -983,15 +1265,14 @@ export default function App() {
                       const v = Number(e.target.value);
                       if (!Number.isNaN(v)) setBpm(Math.max(40, Math.min(240, v)));
                     }}
-                    className="w-10 bg-transparent text-center font-mono tabular-nums text-xs font-semibold hw-screen-text focus:outline-none"
+                    className="w-9 bg-transparent text-center font-mono tabular-nums text-xs font-semibold hw-screen-text focus:outline-none"
                   />
-                  <span className="text-[10px] font-mono hw-screen-dim">BPM</span>
                 </div>
               </div>
 
-              {/* 3-Skin Hardware Finish Selector */}
+              {/* 4-Skin Hardware Finish Selector */}
               <div
-                className="hw-well flex items-center gap-1 p-0.5 rounded-[6px]"
+                className="hw-well flex items-center gap-0.5 p-0.5 rounded-[6px] shrink-0"
                 role="group"
                 aria-label="Hardware skin"
               >
@@ -1005,7 +1286,7 @@ export default function App() {
                       aria-pressed={active}
                       onClick={() => setSkin(skinId)}
                       title={`Switch finish to ${theme.name}`}
-                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[4px] text-[10px] font-semibold tracking-wide transition-all whitespace-nowrap ${
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] text-[9.5px] font-semibold tracking-wide transition-all whitespace-nowrap ${
                         active ? 'hw-btn-blue' : 'hw-btn opacity-85 hover:opacity-100'
                       }`}
                     >
@@ -1022,29 +1303,31 @@ export default function App() {
               </div>
             </div>
 
-          {/* Active Workspace Stage — Exact Matched Deck Height Across Both Tabs */}
-          <main className="px-3 sm:px-4 py-3 flex flex-col gap-2.5 overflow-y-auto">
+          {/* Active Workspace Stage — Locked iPad Geometry (Exact Matched Deck Height Across Both Tabs) */}
+          <main className="flex-1 min-h-0 px-3 py-2.5 flex flex-col overflow-hidden">
             {/* TAB 1: SYNTHESIZER */}
             {view === 'synth' && (
-              <div ref={synthDeckRef} className="flex flex-col gap-2.5">
+              <div className="flex-1 min-h-0 flex flex-col gap-2.5">
                 {/* Row 1 (Upper Synth Deck): OSC 1+2 | Drift Gauge + Ring Mod + FX | LFO 1+2 */}
-                <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-stretch">
-                  <div className="md:col-span-4 flex flex-col gap-2.5">
+                <div className="flex-[1.52] min-h-0 grid grid-cols-[3.68fr_4.04fr_2.28fr] gap-2.5 items-stretch">
+                  <div className="flex flex-col gap-2 min-h-0">
                     <OscillatorModule
                       title="OSC 1"
                       params={patch.osc1}
                       onChange={setOsc1}
                       accent="blue"
+                      defaultPwmSource="lfo1"
                     />
                     <OscillatorModule
                       title="OSC 2"
                       params={patch.osc2}
                       onChange={setOsc2}
                       accent="blue"
+                      defaultPwmSource="lfo2"
                     />
                   </div>
 
-                  <div className="md:col-span-5 flex flex-col">
+                  <div className="flex flex-col min-h-0">
                     <DriftAndRingModModule
                       master={patch.master}
                       hostClockLocked={hostClockLocked}
@@ -1053,7 +1336,7 @@ export default function App() {
                     />
                   </div>
 
-                  <div className="md:col-span-3 flex flex-col gap-2.5">
+                  <div className="flex flex-col gap-2 min-h-0">
                     <LfoModule
                       title="LFO 1"
                       lfoIndex={1}
@@ -1072,7 +1355,7 @@ export default function App() {
                 </div>
 
                 {/* Row 2 (Lower Synth Deck): ASM-2 Filter | ENV 1 | ENV 2 | Pitch ENV */}
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-[1.32fr_0.92fr_0.92fr_1.14fr] gap-2.5 items-stretch">
+                <div className="flex-1 min-h-0 grid grid-cols-[1.16fr_0.93fr_0.93fr_1.18fr] gap-2.5 items-stretch">
                   <FilterModule params={patch.filter} onChange={setFilter} />
                   <EnvelopeModule
                     title="ENV 1"
@@ -1093,16 +1376,9 @@ export default function App() {
               </div>
             )}
 
-            {/* TAB 2: COMBINED SEQUENCER + MOD MATRIX (exact same vertical height as Synthesizer tab) */}
+            {/* TAB 2: COMBINED SEQUENCER + MOD MATRIX (exact same locked height as Synthesizer tab) */}
             {view === 'seq-matrix' && (
-              <div
-                className="flex flex-col gap-2.5"
-                style={
-                  synthDeckHeight > 0
-                    ? { minHeight: `${synthDeckHeight}px`, height: `${synthDeckHeight}px` }
-                    : { minHeight: '590px' }
-                }
-              >
+              <div className="flex-1 min-h-0 flex flex-col gap-2.5">
                 <SequencerModule
                   bpm={bpm}
                   onBpmChange={setBpm}
@@ -1129,7 +1405,7 @@ export default function App() {
         </div>
 
           {/* Right End-Cap / Side Cheek */}
-          <div className="hidden sm:block w-3.5 lg:w-4.5 hw-wood-cheek shrink-0 border-l border-black/70" />
+          <div className="w-3.5 hw-wood-cheek shrink-0 border-l border-black/70" />
         </div>
       </div>
     </SkinProvider>

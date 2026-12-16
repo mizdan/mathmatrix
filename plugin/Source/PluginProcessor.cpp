@@ -8,7 +8,16 @@ mathmatrix::OscWave parseWave (const juce::String& s)
     if (s == "sine")     return mathmatrix::OscWave::Sine;
     if (s == "square")   return mathmatrix::OscWave::Square;
     if (s == "supersaw") return mathmatrix::OscWave::Supersaw;
+    if (s == "noise")    return mathmatrix::OscWave::Noise;
     return mathmatrix::OscWave::Saw;
+}
+
+mathmatrix::NoiseColor parseNoiseColor (const juce::String& s)
+{
+    if (s == "pink")     return mathmatrix::NoiseColor::Pink;
+    if (s == "brown")    return mathmatrix::NoiseColor::Brown;
+    if (s == "metallic") return mathmatrix::NoiseColor::Metallic;
+    return mathmatrix::NoiseColor::White;
 }
 
 mathmatrix::FilterTopo parseFilterTopo (const juce::String& s)
@@ -76,6 +85,9 @@ int parseModDest (const juce::String& s)
     if (s == "lfo2Rate")    return 15;
     if (s == "drift")       return 16;
     if (s == "pan")         return 17;
+    if (s == "osc1Pw")      return 18;
+    if (s == "osc2Pw")      return 19;
+    if (s == "bothPw")      return 20;
     return 0;
 }
 
@@ -178,6 +190,8 @@ void MathMatrixAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
             engine.setPitchBend ((static_cast<float> (msg.getPitchWheelValue()) - 8192.0f) / 8192.0f);
         else if (msg.isControllerOfType (1))
             engine.setModWheel (static_cast<float> (msg.getControllerValue()) / 127.0f);
+        else if (msg.isAllNotesOff() || msg.isAllSoundOff())
+            engine.allNotesOff();
     }
 
     auto* outL = buffer.getWritePointer (0);
@@ -188,16 +202,21 @@ void MathMatrixAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
 mathmatrix::PatchState MathMatrixAudioProcessor::parsePatchVar (const juce::var& v)
 {
     mathmatrix::PatchState p;
-    auto parseOsc = [] (const juce::var& o)
+    auto parseOsc = [] (const juce::var& o, int defaultPwmSrc)
     {
         mathmatrix::OscSettings r;
-        r.waveform = parseWave (propS (o, "waveform", "sawtooth"));
-        r.octave   = propI (o, "octave", 0);
-        r.semitone = propI (o, "semitone", 0);
-        r.fine     = propF (o, "fine", 0.0f);
-        r.unison   = propB (o, "unison", false);
-        r.spread   = propF (o, "spread", 25.0f);
-        r.level    = propF (o, "level", 0.8f);
+        r.waveform   = parseWave (propS (o, "waveform", "sawtooth"));
+        r.noiseType  = parseNoiseColor (propS (o, "noiseType", "white"));
+        r.pulseWidth = propF (o, "pulseWidth", 50.0f);
+        r.pwmDepth   = propF (o, "pwmDepth", 0.0f);
+        const auto pwmSrc = propS (o, "pwmSource", defaultPwmSrc == 1 ? "lfo2" : "lfo1");
+        r.pwmSource  = (pwmSrc == "lfo2") ? 1 : 0;
+        r.octave     = propI (o, "octave", 0);
+        r.semitone   = propI (o, "semitone", 0);
+        r.fine       = propF (o, "fine", 0.0f);
+        r.unison     = propB (o, "unison", false);
+        r.spread     = propF (o, "spread", 25.0f);
+        r.level      = propF (o, "level", 0.8f);
         return r;
     };
     auto parseEnv = [] (const juce::var& e)
@@ -225,8 +244,8 @@ mathmatrix::PatchState MathMatrixAudioProcessor::parsePatchVar (const juce::var&
 
     if (auto* d = v.getDynamicObject())
     {
-        p.osc1 = parseOsc (d->getProperty ("osc1"));
-        p.osc2 = parseOsc (d->getProperty ("osc2"));
+        p.osc1 = parseOsc (d->getProperty ("osc1"), 0);
+        p.osc2 = parseOsc (d->getProperty ("osc2"), 1);
         p.env1 = parseEnv (d->getProperty ("env1"));
         p.env2 = parseEnv (d->getProperty ("env2"));
 
@@ -267,6 +286,7 @@ mathmatrix::PatchState MathMatrixAudioProcessor::parsePatchVar (const juce::var&
         p.master.ringModMix     = propF (m, "ringModMix", 0.0f);
         p.master.analogDrift    = propF (m, "analogDrift", 28.0f);
         p.master.glide          = propF (m, "glide", 0.0f);
+        p.master.glideExp       = true;
         p.master.mono           = propS (m, "polyMode", "poly") == "mono";
         p.master.legato         = propB (m, "legato", false);
         p.master.volume         = propF (m, "volume", 0.78f);
@@ -311,6 +331,7 @@ mathmatrix::SequencerState MathMatrixAudioProcessor::parseSequencerVar (const ju
                     dst.tie          = propB (st, "tie", false);
                     dst.accent       = propB (st, "accent", false);
                     dst.slide        = propB (st, "slide", false);
+                    dst.slideTime    = std::clamp (propF (st, "slideTime", 0.065f), 0.015f, 0.30f);
                     dst.probability  = propI (st, "probability", 100);
                     dst.ratchet      = propI (st, "ratchet", 1);
                     dst.cutoffOffset = propF (st, "cutoffOffset", 0.0f);
@@ -355,6 +376,16 @@ void MathMatrixAudioProcessor::triggerUiNoteOff (int midiNote)
 {
     const juce::SpinLock::ScopedLockType lock (midiQueueLock);
     uiMidiQueue.push_back ({ midiNote, 0, false });
+}
+
+void MathMatrixAudioProcessor::triggerAllNotesOff()
+{
+    {
+        const juce::SpinLock::ScopedLockType mLock (midiQueueLock);
+        uiMidiQueue.clear();
+    }
+    const juce::SpinLock::ScopedLockType lock (stateLock);
+    engine.allNotesOff();
 }
 
 juce::var MathMatrixAudioProcessor::getCurrentUiStateJson() const

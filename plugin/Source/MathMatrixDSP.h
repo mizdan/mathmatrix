@@ -43,7 +43,8 @@ inline float midiToFreq (float note) noexcept
     return 440.0f * std::pow (2.0f, (note - 69.0f) / 12.0f);
 }
 
-enum class OscWave : int { Sine = 0, Saw = 1, Square = 2, Supersaw = 3 };
+enum class OscWave : int { Sine = 0, Saw = 1, Square = 2, Supersaw = 3, Noise = 4 };
+enum class NoiseColor : int { White = 0, Pink = 1, Brown = 2, Metallic = 3 };
 enum class FilterTopo : int { SVF = 0, Ladder = 1, Dual = 2 };
 enum class LfoWave : int { Sine = 0, Triangle = 1, Saw = 2, Square = 3, Random = 4 };
 enum class PitchTarget : int { Both = 0, Osc1 = 1, Osc2 = 2 };
@@ -51,6 +52,10 @@ enum class PitchTarget : int { Both = 0, Osc1 = 1, Osc2 = 2 };
 struct OscSettings
 {
     OscWave waveform = OscWave::Saw;
+    NoiseColor noiseType = NoiseColor::White;
+    float pulseWidth = 50.0f; // 5..95 (%)
+    float pwmDepth = 0.0f;    // 0..100 (%)
+    int pwmSource = 0;        // 0 = LFO 1, 1 = LFO 2
     int octave = 0;
     int semitone = 0;
     float fine = 0.0f;
@@ -109,6 +114,7 @@ struct MasterSettings
     float ringModMix = 0.0f;
     float analogDrift = 28.0f;
     float glide = 0.0f;
+    bool glideExp = true; // true = analog 1V/Oct RC exponential, false = linear pitch
     bool mono = false;
     bool legato = false;
     float volume = 0.78f;
@@ -143,6 +149,7 @@ struct SeqStep
     bool tie = false;
     bool accent = false;
     bool slide = false;
+    float slideTime = 0.065f;
     int probability = 100;
     int ratchet = 1;
     float cutoffOffset = 0.0f;
@@ -171,6 +178,8 @@ struct TelemetrySnapshot
     float driftWarmth = 0.0f;
     int activeVoices = 0;
     std::array<float, 8> slotOutputs {};
+    float levelL = 0.0f;
+    float levelR = 0.0f;
     float bpm = 120.0f;
     bool hostPlaying = false;
     bool hostClockLocked = false;
@@ -215,9 +224,9 @@ struct AnalogEnvelope
 
         if (stage == Stage::Attack)
         {
-            const float tau = std::max (0.0025f, std::max (0.004f, env.attack) / 3.35f);
+            const float tau = std::max (0.002f, std::max (0.004f, env.attack) / 1.675f);
             const float coeff = 1.0f - std::exp (-1.0f / (tau * sr));
-            value += (1.036f - value) * coeff;
+            value += (1.2305f - value) * coeff;
             if (value >= 1.0f)
             {
                 value = 1.0f;
@@ -226,13 +235,26 @@ struct AnalogEnvelope
         }
         else if (stage == Stage::Decay)
         {
-            const float tau = std::max (0.006f, std::max (0.008f, env.decay) / 5.0f);
+            const float tau = std::max (0.0025f, std::max (0.008f, env.decay) / 2.5f);
             const float coeff = 1.0f - std::exp (-1.0f / (tau * sr));
-            value += (env.sustain - value) * coeff;
-            if (std::abs (value - env.sustain) < 1e-4f)
+            if (value > env.sustain)
             {
-                value = env.sustain;
-                stage = Stage::Sustain;
+                const float undershoot = env.sustain - std::max (0.0f, 1.0f - env.sustain) * 0.089425f;
+                value += (undershoot - value) * coeff;
+                if (value <= env.sustain + 1e-4f)
+                {
+                    value = env.sustain;
+                    stage = Stage::Sustain;
+                }
+            }
+            else
+            {
+                value += (env.sustain - value) * coeff;
+                if (std::abs (value - env.sustain) < 1e-4f)
+                {
+                    value = env.sustain;
+                    stage = Stage::Sustain;
+                }
             }
         }
         else if (stage == Stage::Sustain)
@@ -241,7 +263,7 @@ struct AnalogEnvelope
         }
         else if (stage == Stage::Release)
         {
-            const float tau = std::max (0.006f, std::max (0.008f, env.release) / 5.2f);
+            const float tau = std::max (0.003f, std::max (0.008f, env.release) / 2.6f);
             const float coeff = 1.0f - std::exp (-1.0f / (tau * sr));
             value += (0.0f - value) * coeff;
             if (value < 0.0018f)
@@ -392,6 +414,69 @@ struct StereoAsm2Filter
     }
 };
 
+struct NoiseOscState
+{
+    uint32_t rng = 0x12345678u;
+    uint32_t lfsr = 0x5a3du;
+    float b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    float brown = 0.0f;
+    float metalHold = 0.0f;
+    float metalSmooth = 0.0f;
+    float clockPhase = 0.0f;
+
+    void seed (uint32_t s) noexcept
+    {
+        rng = s ? s : 0x51A9F321u;
+        lfsr = (s & 0x7fffu) ? (s & 0x7fffu) : 0x5a3du;
+        b0 = b1 = b2 = b3 = b4 = b5 = b6 = 0.0f;
+        brown = 0.0f;
+        metalHold = metalSmooth = 0.0f;
+        clockPhase = 0.0f;
+    }
+
+    inline float nextSample (NoiseColor color, float baseFreq, float sr) noexcept
+    {
+        rng = rng * 1664525u + 1013904223u;
+        const float w = static_cast<float> (rng) / 2147483648.0f - 1.0f;
+
+        if (color == NoiseColor::White)
+            return w * 0.68f;
+
+        if (color == NoiseColor::Pink)
+        {
+            b0 = 0.99886f * b0 + w * 0.0555179f;
+            b1 = 0.99332f * b1 + w * 0.0750759f;
+            b2 = 0.96900f * b2 + w * 0.1538520f;
+            b3 = 0.86650f * b3 + w * 0.3104856f;
+            b4 = 0.55000f * b4 + w * 0.5329522f;
+            b5 = -0.7616f * b5 - w * 0.0168980f;
+            const float p = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362f;
+            b6 = w * 0.115926f;
+            return std::clamp (p * 0.145f, -1.0f, 1.0f);
+        }
+
+        if (color == NoiseColor::Brown)
+        {
+            brown = (brown + 0.032f * w) / 1.032f;
+            return std::clamp (brown * 3.1f, -1.0f, 1.0f);
+        }
+
+        // Metallic 15-bit LFSR XOR hardware noise tracked to note pitch
+        const float shiftHz = std::clamp (baseFreq * 8.0f, 120.0f, sr * 0.45f);
+        clockPhase += shiftHz / sr;
+        if (clockPhase >= 1.0f)
+        {
+            clockPhase -= std::floor (clockPhase);
+            const uint32_t bit = ((lfsr >> 0) ^ (lfsr >> 1) ^ (lfsr >> 6)) & 1u;
+            lfsr = ((lfsr >> 1) | (bit << 14)) & 0x7fffu;
+            if (lfsr == 0) lfsr = 0x5a3du;
+            metalHold = ((lfsr & 1u) ? 1.0f : -1.0f) * 0.62f + (((lfsr >> 3) & 1u) ? 0.18f : -0.18f);
+        }
+        metalSmooth += (metalHold - metalSmooth) * 0.62f;
+        return metalSmooth;
+    }
+};
+
 struct Voice
 {
     bool active = false;
@@ -401,14 +486,20 @@ struct Voice
     float velocity = 0.8f;
     float targetFreq = 261.63f;
     float currentFreq = 261.63f;
+    float glideStartPitch = 8.0314f;
+    float glideTargetPitch = 8.0314f;
+    float glideProgress = 1.0f;
     float stepGlideSec = 0.0f;
     float randomVal = 0.0f;
     float cutoffLockOffset = 0.0f;
     float accentBoost = 0.0f;
     uint64_t age = 0;
+    int seqGateSamples = 0;
 
     float osc1Phase[5] {};
     float osc2Phase[5] {};
+    NoiseOscState osc1Noise[2] {};
+    NoiseOscState osc2Noise[2] {};
 
     float slopOsc1Cents = 0.0f;
     float slopOsc2Cents = 0.0f;
@@ -444,6 +535,7 @@ public:
         for (auto& v : voices)
         {
             v.active = false;
+            v.seqGateSamples = 0;
             v.filter.reset();
         }
         chorusBufL.fill (0.0f);
@@ -453,6 +545,14 @@ public:
         chorusIdx = 0;
         delayIdx = 0;
         delayLpL = delayLpR = 0.0f;
+        seqTiedVoiceIdx = -1;
+        flushState = 0;
+        flushGain = 1.0f;
+    }
+
+    void allNotesOff() noexcept
+    {
+        flushState = 1; // 4ms click-free fade-out -> clear voices & FX buffers -> 4ms fade-in
     }
 
     void setPatch (const PatchState& next) noexcept { patch = next; }
@@ -467,12 +567,13 @@ public:
             seqStepCursor = (seq.direction == 1) ? std::max (0, seq.length - 1) : 0;
             seqPendDir = 1;
             seqSampleAccum = 0.0;
-            seqGateSamplesRemaining = 0;
+            seqTiedVoiceIdx = -1;
         }
     }
 
-    void noteOn (int midiNote, float velocityNorm, bool isSeq = false,
-                 bool slide = false, bool accent = false, float cutoffLock = 0.0f) noexcept
+    int noteOn (int midiNote, float velocityNorm, bool isSeq = false,
+                bool slide = false, bool accent = false, float cutoffLock = 0.0f,
+                float slideTimeSec = 0.065f) noexcept
     {
         const float targetFreq = midiToFreq (static_cast<float> (midiNote));
         const bool isMono = patch.master.mono;
@@ -481,30 +582,64 @@ public:
         if (isMono || globalLegato || slide)
         {
             Voice* existing = nullptr;
-            for (auto& v : voices)
-                if (v.active && ! v.released) { existing = &v; break; }
-            if (! existing && isMono)
+            if (isSeq && seqTiedVoiceIdx >= 0 && seqTiedVoiceIdx < kMaxVoices)
+            {
+                auto& candidate = voices[static_cast<size_t> (seqTiedVoiceIdx)];
+                if (candidate.active)
+                    existing = &candidate;
+            }
+            if (! existing)
+            {
                 for (auto& v : voices)
-                    if (v.active) { existing = &v; break; }
+                {
+                    if (! v.active || v.released) continue;
+                    if (! isMono && v.isSeqVoice != isSeq) continue;
+                    if (! existing || v.age > existing->age) existing = &v;
+                }
+            }
+            if (! existing && isMono)
+            {
+                for (auto& v : voices)
+                    if (v.active && (! existing || v.age > existing->age)) existing = &v;
+            }
 
             if (existing)
             {
-                const bool legatoActive = slide || (! existing->released && (globalLegato || isMono));
+                const bool wasStillHeld = ! existing->released;
+                const bool legatoActive = wasStillHeld && (slide || globalLegato || isMono);
+                const bool skipEnv1 = wasStillHeld && (slide || (legatoActive && patch.env1.legato));
+                const bool skipEnv2 = wasStillHeld && (slide || (legatoActive && patch.env2.legato));
+                const bool skipPitch = wasStillHeld && (slide || (legatoActive && patch.pitchEnv.legato));
+
                 existing->note = midiNote;
                 existing->velocity = std::clamp (velocityNorm, 0.05f, 1.0f);
                 existing->targetFreq = targetFreq;
-                existing->stepGlideSec = slide ? std::max (0.065f, patch.master.glide) : 0.0f;
-                if (std::max (patch.master.glide, existing->stepGlideSec) <= 0.002f)
+                existing->stepGlideSec = slide ? std::clamp (slideTimeSec, 0.015f, 0.30f) : 0.0f;
+                const float effGlide = (existing->stepGlideSec > 0.0f) ? existing->stepGlideSec : patch.master.glide;
+                if (effGlide <= 0.002f)
+                {
                     existing->currentFreq = targetFreq;
+                    const float pLog = std::log2 (std::max (16.0f, targetFreq));
+                    existing->glideStartPitch = pLog;
+                    existing->glideTargetPitch = pLog;
+                    existing->glideProgress = 1.0f;
+                }
+                else
+                {
+                    existing->glideStartPitch = std::log2 (std::max (16.0f, existing->currentFreq));
+                    existing->glideTargetPitch = std::log2 (std::max (16.0f, targetFreq));
+                    existing->glideProgress = 0.0f;
+                }
                 existing->cutoffLockOffset = cutoffLock;
                 existing->accentBoost = accent ? 0.35f : 0.0f;
                 existing->released = false;
                 existing->isSeqVoice = isSeq;
-                if (! (slide || (legatoActive && patch.env1.legato)))     existing->env1.trigger (false);
-                if (! (slide || (legatoActive && patch.env2.legato)))     existing->env2.trigger (false);
-                if (! (slide || (legatoActive && patch.pitchEnv.legato))) existing->pitchEnv.trigger (false);
+                existing->seqGateSamples = 0;
+                if (! skipEnv1)  existing->env1.trigger (false);
+                if (! skipEnv2)  existing->env2.trigger (false);
+                if (! skipPitch) existing->pitchEnv.trigger (false);
                 lastMonoFreq = targetFreq;
-                return;
+                return static_cast<int> (existing - voices.data());
             }
         }
 
@@ -519,16 +654,22 @@ public:
                     target = &v;
         }
 
-        const float stepGlide = slide ? std::max (0.065f, patch.master.glide) : 0.0f;
-        const bool shouldGlide = std::max (patch.master.glide, stepGlide) > 0.002f;
+        const float stepGlide = slide ? std::clamp (slideTimeSec, 0.015f, 0.30f) : 0.0f;
+        const float effGlide = (stepGlide > 0.0f) ? stepGlide : patch.master.glide;
+        const bool shouldGlide = effGlide > 0.002f;
 
         target->active = true;
         target->released = false;
         target->isSeqVoice = isSeq;
+        target->seqGateSamples = 0;
         target->note = midiNote;
         target->velocity = std::clamp (velocityNorm, 0.05f, 1.0f);
         target->targetFreq = targetFreq;
-        target->currentFreq = (shouldGlide && lastMonoFreq > 0.0f) ? lastMonoFreq : targetFreq;
+        const float initFreq = (shouldGlide && lastMonoFreq > 0.0f) ? lastMonoFreq : targetFreq;
+        target->currentFreq = initFreq;
+        target->glideStartPitch = std::log2 (std::max (16.0f, initFreq));
+        target->glideTargetPitch = std::log2 (std::max (16.0f, targetFreq));
+        target->glideProgress = (shouldGlide && std::abs (initFreq - targetFreq) > 0.05f) ? 0.0f : 1.0f;
         target->stepGlideSec = stepGlide;
         target->randomVal = nextRand();
         target->cutoffLockOffset = cutoffLock;
@@ -552,11 +693,16 @@ public:
             target->osc1Phase[i] = 0.0f;
             target->osc2Phase[i] = 0.0f;
         }
+        target->osc1Noise[0].seed (rngState ^ 0x19a3u);
+        target->osc1Noise[1].seed (rngState ^ 0x73d1u);
+        target->osc2Noise[0].seed (rngState ^ 0x4b97u);
+        target->osc2Noise[1].seed (rngState ^ 0x9c25u);
         target->filter.reset();
         target->env1.trigger (true);
         target->env2.trigger (true);
         target->pitchEnv.trigger (true);
         lastMonoFreq = targetFreq;
+        return static_cast<int> (target - voices.data());
     }
 
     void noteOff (int midiNote, bool onlySeq = false) noexcept
@@ -568,6 +714,7 @@ public:
             if (v.note == midiNote)
             {
                 v.released = true;
+                v.seqGateSamples = 0;
                 v.env1.release();
                 v.env2.release();
                 v.pitchEnv.release();
@@ -579,14 +726,19 @@ public:
     {
         for (auto& v : voices)
         {
-            if (v.active && v.isSeqVoice && ! v.released)
+            if (v.active && v.isSeqVoice)
             {
-                v.released = true;
-                v.env1.release();
-                v.env2.release();
-                v.pitchEnv.release();
+                v.seqGateSamples = 0;
+                if (! v.released)
+                {
+                    v.released = true;
+                    v.env1.release();
+                    v.env2.release();
+                    v.pitchEnv.release();
+                }
             }
         }
+        seqTiedVoiceIdx = -1;
         seqCurrentStep = -1;
     }
 
@@ -606,20 +758,14 @@ public:
         wasSeqRunning = seqShouldRun;
 
         const double stepSamples = std::max (256.0, (60.0 / activeBpm) * seq.stepBeats * sr);
+        float blockSqL = 0.0f, blockSqR = 0.0f;
+        float blockPeakL = 0.0f, blockPeakR = 0.0f;
 
         for (int s = 0; s < numSamples; ++s)
         {
             // Sample-accurate internal / DAW-synced step sequencer
             if (seqShouldRun)
             {
-                if (seqGateSamplesRemaining > 0)
-                {
-                    if (--seqGateSamplesRemaining == 0 && lastSeqNote >= 0)
-                    {
-                        noteOff (lastSeqNote, true);
-                        lastSeqNote = -1;
-                    }
-                }
                 if (seqSampleAccum <= 0.0)
                 {
                     triggerCurrentSeqStep (stepSamples);
@@ -653,13 +799,26 @@ public:
             float dispDrift1 = 0.0f, dispDrift2 = 0.0f;
             std::array<float, 8> slotOut {};
 
-            for (auto& v : voices)
+            for (int vIdx = 0; vIdx < kMaxVoices; ++vIdx)
             {
+                auto& v = voices[static_cast<size_t> (vIdx)];
                 if (! v.active) continue;
+                if (v.seqGateSamples > 0)
+                {
+                    if (--v.seqGateSamples == 0 && ! v.released)
+                    {
+                        v.released = true;
+                        v.env1.release();
+                        v.env2.release();
+                        v.pitchEnv.release();
+                    }
+                }
                 const float env1Val = v.env1.process (patch.env1, sr);
                 if (! v.env1.isActive())
                 {
                     v.active = false;
+                    v.seqGateSamples = 0;
+                    if (seqTiedVoiceIdx == vIdx) seqTiedVoiceIdx = -1;
                     continue;
                 }
                 ++activeCount;
@@ -667,18 +826,29 @@ public:
                 const float pitchEnvVal = v.pitchEnv.process (patch.pitchEnv, sr);
                 v.elapsedSec += dt;
 
-                const float activeGlide = std::max (patch.master.glide, v.stepGlideSec);
-                if (activeGlide <= 0.002f)
+                const float activeGlide = (v.stepGlideSec > 0.0f) ? v.stepGlideSec : patch.master.glide;
+                if (activeGlide <= 0.002f || v.glideProgress >= 1.0f)
+                {
                     v.currentFreq = v.targetFreq;
+                    v.glideProgress = 1.0f;
+                }
                 else
-                    v.currentFreq += (v.targetFreq - v.currentFreq) * (1.0f - std::exp (-dt / (activeGlide * 0.35f + 0.003f)));
+                {
+                    v.glideProgress = std::min (1.0f, v.glideProgress + dt / activeGlide);
+                    const float u = v.glideProgress;
+                    const float shaped = (1.0f - std::exp (-4.5f * u)) / (1.0f - std::exp (-4.5f));
+                    const float pitch = v.glideStartPitch + (v.glideTargetPitch - v.glideStartPitch) * shaped;
+                    v.currentFreq = std::pow (2.0f, pitch);
+                }
 
                 const float fade1 = (patch.lfo1.fadeIn > 0.01f) ? std::min (1.0f, v.elapsedSec / patch.lfo1.fadeIn) : 1.0f;
                 const float fade2 = (patch.lfo2.fadeIn > 0.01f) ? std::min (1.0f, v.elapsedSec / patch.lfo2.fadeIn) : 1.0f;
                 const float p1 = patch.lfo1.retrigger ? std::fmod (lfo1Phase - v.lfo1Offset + 1.0f, 1.0f) : lfo1Phase;
                 const float p2 = patch.lfo2.retrigger ? std::fmod (lfo2Phase - v.lfo2Offset + 1.0f, 1.0f) : lfo2Phase;
-                const float vLfo1 = evalLfo (patch.lfo1.waveform, p1, lfo1Sh) * patch.lfo1.depth * fade1;
-                const float vLfo2 = evalLfo (patch.lfo2.waveform, p2, lfo2Sh) * patch.lfo2.depth * fade2;
+                const float rawLfo1 = evalLfo (patch.lfo1.waveform, p1, lfo1Sh) * fade1;
+                const float rawLfo2 = evalLfo (patch.lfo2.waveform, p2, lfo2Sh) * fade2;
+                const float vLfo1 = rawLfo1 * patch.lfo1.depth;
+                const float vLfo2 = rawLfo2 * patch.lfo2.depth;
 
                 v.driftPhase1A += dt * 0.43f; if (v.driftPhase1A > kTwoPi) v.driftPhase1A -= kTwoPi;
                 v.driftPhase1B += dt * 1.19f; if (v.driftPhase1B > kTwoPi) v.driftPhase1B -= kTwoPi;
@@ -692,7 +862,7 @@ public:
                 const float driftCv = (rawD1 + rawD2) * 0.5f;
                 const float keytrack = (static_cast<float> (v.note) - 60.0f) / 36.0f;
 
-                float modO1P = 0, modO2P = 0, modO1L = 0, modO2L = 0, modO1Sp = 0, modO2Sp = 0;
+                float modO1P = 0, modO2P = 0, modO1Pw = 0, modO2Pw = 0, modO1L = 0, modO2L = 0, modO1Sp = 0, modO2Sp = 0;
                 float modRm = 0, modCutOct = 0, modRes = 0, modMorph = 0, modDrv = 0, modAmp = 0, modDrift = 0, modPan = 0;
 
                 for (int i = 0; i < 8; ++i)
@@ -733,6 +903,9 @@ public:
                         case 13: modAmp += out; break;
                         case 16: modDrift += out * 100.0f; break;
                         case 17: modPan += out; break;
+                        case 18: modO1Pw += out * 45.0f; break;
+                        case 19: modO2Pw += out * 45.0f; break;
+                        case 20: modO1Pw += out * 45.0f; modO2Pw += out * 45.0f; break;
                         default: break;
                     }
                 }
@@ -753,9 +926,14 @@ public:
                 const float f1 = std::clamp (v.currentFreq * std::pow (2.0f, s1 / 12.0f), 16.0f, 18000.0f);
                 const float f2 = std::clamp (v.currentFreq * std::pow (2.0f, s2 / 12.0f), 16.0f, 18000.0f);
 
+                const float pwmSrc1 = (patch.osc1.pwmSource == 1) ? rawLfo2 : rawLfo1;
+                const float pwmSrc2 = (patch.osc2.pwmSource == 0) ? rawLfo1 : rawLfo2;
+                const float pw1 = std::clamp ((patch.osc1.pulseWidth + pwmSrc1 * (patch.osc1.pwmDepth * 0.44f) + modO1Pw) / 100.0f, 0.05f, 0.95f);
+                const float pw2 = std::clamp ((patch.osc2.pulseWidth + pwmSrc2 * (patch.osc2.pwmDepth * 0.44f) + modO2Pw) / 100.0f, 0.05f, 0.95f);
+
                 float o1L = 0, o1R = 0, o2L = 0, o2R = 0;
-                renderOscBank (v.osc1Phase, patch.osc1, f1, std::clamp (patch.osc1.spread + modO1Sp, 0.0f, 100.0f), effDrift, o1L, o1R);
-                renderOscBank (v.osc2Phase, patch.osc2, f2, std::clamp (patch.osc2.spread + modO2Sp, 0.0f, 100.0f), effDrift, o2L, o2R);
+                renderOscBank (v.osc1Phase, v.osc1Noise, patch.osc1, f1, std::clamp (patch.osc1.spread + modO1Sp, 0.0f, 100.0f), effDrift, pw1, o1L, o1R);
+                renderOscBank (v.osc2Phase, v.osc2Noise, patch.osc2, f2, std::clamp (patch.osc2.spread + modO2Sp, 0.0f, 100.0f), effDrift, pw2, o2L, o2R);
 
                 const float l1 = std::clamp (patch.osc1.level + modO1L, 0.0f, 1.2f) * 0.5f;
                 const float l2 = std::clamp (patch.osc2.level + modO2L, 0.0f, 1.2f) * 0.5f;
@@ -816,13 +994,55 @@ public:
             sigL += delayLpL * patch.master.delayMix;
             sigR += delayLpR * patch.master.delayMix;
 
-            // Master Volume + Soft Analog Limiter
-            const float masterVol = patch.master.volume * 0.85f;
-            outL[s] = fastTanh (sigL * masterVol);
-            outR[s] = fastTanh (sigR * masterVol);
+            // Master Volume + Soft Analog Limiter + Click-Free Preset-Switch Flush
+            if (flushState == 1)
+            {
+                const float step = 1.0f / std::max (1.0f, 0.004f * sr);
+                flushGain = std::max (0.0f, flushGain - step);
+                if (flushGain <= 0.0f)
+                {
+                    for (auto& v : voices)
+                    {
+                        v.active = false;
+                        v.released = true;
+                        v.seqGateSamples = 0;
+                        v.filter.reset();
+                    }
+                    chorusBufL.fill (0.0f);
+                    chorusBufR.fill (0.0f);
+                    delayBufL.fill (0.0f);
+                    delayBufR.fill (0.0f);
+                    delayLpL = delayLpR = 0.0f;
+                    seqTiedVoiceIdx = -1;
+                    lastMonoFreq = 0.0f;
+                    flushState = 2;
+                }
+            }
+            else if (flushState == 2)
+            {
+                const float step = 1.0f / std::max (1.0f, 0.004f * sr);
+                flushGain = std::min (1.0f, flushGain + step);
+                if (flushGain >= 1.0f)
+                    flushState = 0;
+            }
+
+            const float masterVol = patch.master.volume * 0.85f * flushGain;
+            const float finalL = fastTanh (sigL * masterVol);
+            const float finalR = fastTanh (sigR * masterVol);
+            outL[s] = finalL;
+            outR[s] = finalR;
+            const float absL = std::abs (finalL);
+            const float absR = std::abs (finalR);
+            blockSqL += finalL * finalL;
+            blockSqR += finalR * finalR;
+            if (absL > blockPeakL) blockPeakL = absL;
+            if (absR > blockPeakR) blockPeakR = absR;
 
             if (s == numSamples - 1)
             {
+                const float invN = 1.0f / static_cast<float> (std::max (1, numSamples));
+                const float rmsL = std::sqrt (blockSqL * invN);
+                const float rmsR = std::sqrt (blockSqR * invN);
                 telemetry.lfo1Value = gLfo1;
                 telemetry.lfo2Value = gLfo2;
                 telemetry.driftCentsOsc1 = dispDrift1;
@@ -830,6 +1050,8 @@ public:
                 telemetry.driftWarmth = patch.master.analogDrift / 100.0f;
                 telemetry.activeVoices = activeCount;
                 telemetry.slotOutputs = slotOut;
+                telemetry.levelL = std::min (1.5f, rmsL * 0.92f + blockPeakL * 0.35f);
+                telemetry.levelR = std::min (1.5f, rmsR * 0.92f + blockPeakR * 0.35f);
                 telemetry.bpm = activeBpm;
                 telemetry.hostPlaying = seqShouldRun;
                 telemetry.hostClockLocked = hasHostClock;
@@ -863,15 +1085,19 @@ private:
         return 0.0f;
     }
 
-    inline float evalSingleWave (OscWave w, float phase, float dt) const noexcept
+    inline float evalSingleWave (OscWave w, float phase, float dt, float pulseWidth = 0.5f) const noexcept
     {
         if (w == OscWave::Sine)
             return std::sin (phase * kTwoPi);
         if (w == OscWave::Square)
         {
-            float v = phase < 0.5f ? 1.0f : -1.0f;
+            const float pw = std::clamp (pulseWidth, 0.05f, 0.95f);
+            float v = phase < pw ? 1.0f : -1.0f;
             v += polyBlep (phase, dt);
-            v -= polyBlep (std::fmod (phase + 0.5f, 1.0f), dt);
+            float fall = phase - pw;
+            if (fall < 0.0f) fall += 1.0f;
+            v -= polyBlep (fall, dt);
+            v -= (2.0f * pw - 1.0f);
             return v;
         }
         float v = 2.0f * phase - 1.0f;
@@ -879,10 +1105,29 @@ private:
         return v;
     }
 
-    inline void renderOscBank (float* phases, const OscSettings& osc, float baseFreq,
-                               float spreadPct, float drift, float& outL, float& outR) const noexcept
+    inline void renderOscBank (float* phases, NoiseOscState* noiseSt, const OscSettings& osc, float baseFreq,
+                               float spreadPct, float drift, float pulseWidth, float& outL, float& outR) const noexcept
     {
         const float spreadNorm = std::clamp (spreadPct / 100.0f, 0.0f, 1.0f);
+        if (osc.waveform == OscWave::Noise)
+        {
+            if (osc.unison)
+            {
+                const float detCents = 4.0f + spreadNorm * 40.0f;
+                const float panW = 0.22f + spreadNorm * 0.72f;
+                const float sL = noiseSt[0].nextSample (osc.noiseType, baseFreq * std::pow (2.0f, -detCents / 1200.0f), sr) * 0.72f;
+                const float sR = noiseSt[1].nextSample (osc.noiseType, baseFreq * std::pow (2.0f,  detCents / 1200.0f), sr) * 0.72f;
+                outL = sL * (0.5f + panW * 0.5f) + sR * (0.5f - panW * 0.5f);
+                outR = sL * (0.5f - panW * 0.5f) + sR * (0.5f + panW * 0.5f);
+            }
+            else
+            {
+                const float s = noiseSt[0].nextSample (osc.noiseType, baseFreq, sr) * 0.92f;
+                outL = s;
+                outR = s;
+            }
+            return;
+        }
         if (osc.waveform == OscWave::Supersaw)
         {
             static constexpr float ratios[5] { -1.0f, -0.44f, 0.0f, 0.44f, 1.0f };
@@ -914,8 +1159,10 @@ private:
             const float dtR = std::min (0.45f, fR / sr);
             phases[0] += dtL; if (phases[0] >= 1.0f) phases[0] -= 1.0f;
             phases[1] += dtR; if (phases[1] >= 1.0f) phases[1] -= 1.0f;
-            const float sL = evalSingleWave (osc.waveform, phases[0], dtL) * 0.62f;
-            const float sR = evalSingleWave (osc.waveform, phases[1], dtR) * 0.62f;
+            const float pwL = std::clamp (pulseWidth + drift * 0.022f, 0.05f, 0.95f);
+            const float pwR = std::clamp (pulseWidth - drift * 0.018f, 0.05f, 0.95f);
+            const float sL = evalSingleWave (osc.waveform, phases[0], dtL, pwL) * 0.62f;
+            const float sR = evalSingleWave (osc.waveform, phases[1], dtR, pwR) * 0.62f;
             outL = sL * (0.5f + panW * 0.5f) + sR * (0.5f - panW * 0.5f);
             outR = sL * (0.5f - panW * 0.5f) + sR * (0.5f + panW * 0.5f);
         }
@@ -923,7 +1170,8 @@ private:
         {
             const float dt = std::min (0.45f, baseFreq / sr);
             phases[0] += dt; if (phases[0] >= 1.0f) phases[0] -= 1.0f;
-            const float s = evalSingleWave (osc.waveform, phases[0], dt) * 0.85f;
+            const float effPw = std::clamp (pulseWidth + drift * 0.025f, 0.05f, 0.95f);
+            const float s = evalSingleWave (osc.waveform, phases[0], dt, effPw) * 0.85f;
             outL = s;
             outR = s;
         }
@@ -947,20 +1195,71 @@ private:
         seqCurrentStep = idx;
         const auto& step = seq.steps[static_cast<size_t> (idx)];
 
+        const int prevTied = seqTiedVoiceIdx;
         if (step.active && (step.probability >= 100 || (nextRand() * 0.5f + 0.5f) * 100.0f <= step.probability))
         {
+            int nextIdx = -1;
+            if (len == 1) nextIdx = 0;
+            else if (seq.direction == 0) nextIdx = (idx + 1) % len;
+            else if (seq.direction == 1) nextIdx = (idx - 1 + len) % len;
+            else if (seq.direction == 2)
+            {
+                int n = idx + seqPendDir;
+                if (n >= len) n = len - 2;
+                else if (n < 0) n = 1;
+                nextIdx = std::clamp (n, 0, len - 1);
+            }
+            const bool nextStepSlides = (nextIdx >= 0)
+                && seq.steps[static_cast<size_t> (nextIdx)].active
+                && seq.steps[static_cast<size_t> (nextIdx)].slide
+                && seq.steps[static_cast<size_t> (nextIdx)].probability >= 100;
+
             const int finalNote = std::clamp (step.note + seq.transpose, 12, 108);
-            noteOn (finalNote, static_cast<float> (step.velocity) / 127.0f,
-                    true, step.slide, step.accent, step.cutoffOffset / 100.0f);
-            lastSeqNote = finalNote;
-            seqGateSamplesRemaining = step.tie
-                ? 0
-                : static_cast<int> (stepSamples * std::clamp (step.gate, 0.12f, 0.96f));
+            const int vIdx = noteOn (finalNote, static_cast<float> (step.velocity) / 127.0f,
+                                     true, step.slide, step.accent, step.cutoffOffset / 100.0f,
+                                     step.slideTime);
+
+            // Release any previously tied voice that was NOT reused (e.g. Poly mode non-slide step)
+            if (prevTied >= 0 && prevTied < kMaxVoices && prevTied != vIdx)
+            {
+                auto& prevV = voices[static_cast<size_t> (prevTied)];
+                prevV.seqGateSamples = 0;
+                if (prevV.active && ! prevV.released)
+                {
+                    prevV.released = true;
+                    prevV.env1.release();
+                    prevV.env2.release();
+                    prevV.pitchEnv.release();
+                }
+            }
+
+            if (step.tie || nextStepSlides)
+            {
+                voices[static_cast<size_t> (vIdx)].seqGateSamples = 0;
+                seqTiedVoiceIdx = vIdx;
+            }
+            else
+            {
+                voices[static_cast<size_t> (vIdx)].seqGateSamples =
+                    std::max (1, static_cast<int> (stepSamples * std::clamp (step.gate, 0.12f, 0.96f)));
+                seqTiedVoiceIdx = -1;
+            }
         }
-        else if (lastSeqNote >= 0)
+        else
         {
-            noteOff (lastSeqNote, true);
-            lastSeqNote = -1;
+            if (prevTied >= 0 && prevTied < kMaxVoices)
+            {
+                auto& prevV = voices[static_cast<size_t> (prevTied)];
+                prevV.seqGateSamples = 0;
+                if (prevV.active && ! prevV.released)
+                {
+                    prevV.released = true;
+                    prevV.env1.release();
+                    prevV.env2.release();
+                    prevV.pitchEnv.release();
+                }
+            }
+            seqTiedVoiceIdx = -1;
         }
 
         if (len > 1)
@@ -998,9 +1297,10 @@ private:
     int seqStepCursor = 0;
     int seqPendDir = 1;
     int seqCurrentStep = -1;
-    int lastSeqNote = -1;
-    int seqGateSamplesRemaining = 0;
+    int seqTiedVoiceIdx = -1;
     double seqSampleAccum = 0.0;
+    int flushState = 0;
+    float flushGain = 1.0f;
 
     std::array<float, kChorusSize> chorusBufL {};
     std::array<float, kChorusSize> chorusBufR {};

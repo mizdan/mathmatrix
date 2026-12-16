@@ -30,6 +30,8 @@ export interface HostTelemetryEvent {
   driftWarmth: number;
   activeVoices: number;
   slotOutputs: number[];
+  levelL?: number;
+  levelR?: number;
   bpm?: number;
   hostPlaying?: boolean;
   hostClockLocked?: boolean;
@@ -52,6 +54,8 @@ class NativePluginBridge {
     driftWarmth: 0,
     activeVoices: 0,
     slotOutputs: [0, 0, 0, 0, 0, 0, 0, 0],
+    levelL: 0,
+    levelR: 0,
   };
   private listenersBound = false;
   private onHostTempoCb: ((bpm: number, locked: boolean) => void) | null = null;
@@ -111,6 +115,8 @@ class NativePluginBridge {
           this.latestTelemetry.slotOutputs[i] = data.slotOutputs[i] ?? 0;
         }
       }
+      this.latestTelemetry.levelL = typeof data.levelL === 'number' ? data.levelL : 0;
+      this.latestTelemetry.levelR = typeof data.levelR === 'number' ? data.levelR : 0;
       if (typeof data.bpm === 'number' && this.onHostTempoCb) {
         this.onHostTempoCb(data.bpm, Boolean(data.hostClockLocked));
       }
@@ -167,6 +173,10 @@ class NativePluginBridge {
 
   public sendNoteOff(midiNote: number): void {
     this.emit('noteOff', { note: midiNote });
+  }
+
+  public sendAllNotesOff(): void {
+    this.emit('allNotesOff', {});
   }
 }
 

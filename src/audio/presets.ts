@@ -6,7 +6,65 @@ import {
   EXPERIMENTAL_1000_CATEGORIES,
   EXPERIMENTAL_PRESETS_1000,
 } from './experimentalPresets1000';
-import { ModSlot, Preset, SequencerPattern, StepData, SynthPatch } from './types';
+import {
+  ANALOG_1000_CATEGORIES,
+  ANALOG_PRESETS_1000,
+} from './analogPresets1000';
+import {
+  NOISE_1000_CATEGORIES,
+  NOISE_PRESETS_1000,
+} from './noisePresets1000';
+import {
+  PWM_AND_PADS_400_CATEGORIES,
+  PWM_AND_PADS_PRESETS_400,
+} from './pwmAndPadsPresets400';
+import {
+  DRUMS_AND_PERCUSSION_200_CATEGORIES,
+  DRUMS_AND_PERCUSSION_PRESETS_200,
+} from './drumsAndPercussionPresets200';
+import {
+  ModSlot,
+  Preset,
+  RANDOM_SLIDE_MAX,
+  RANDOM_SLIDE_MIN,
+  SequencerPattern,
+  StepData,
+  SynthPatch,
+} from './types';
+
+/**
+ * Deterministic per-step slide-length generator in [RANDOM_SLIDE_MIN, RANDOM_SLIDE_MAX]
+ * (half of default 0.065s up to default 0.065s -> 0.0325s..0.065s).
+ */
+export function computeRandomStepSlideTime(seedKey: string, stepIndex: number): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < seedKey.length; i++) {
+    h ^= seedKey.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  h ^= (stepIndex + 1) * 0x9e3779b1;
+  h = Math.imul(h ^ (h >>> 15), 0x85ebca6b) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  const u = ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  return Number((RANDOM_SLIDE_MIN + u * (RANDOM_SLIDE_MAX - RANDOM_SLIDE_MIN)).toFixed(4));
+}
+
+export function applyRandomSlideTimesToPattern(
+  pattern: SequencerPattern,
+  seedKey: string,
+  onlyMissing = false
+): SequencerPattern {
+  return {
+    ...pattern,
+    steps: pattern.steps.map((step, idx) => ({
+      ...step,
+      slideTime:
+        onlyMissing && typeof step.slideTime === 'number'
+          ? step.slideTime
+          : computeRandomStepSlideTime(seedKey, idx),
+    })),
+  };
+}
 
 function makeModSlots(overrides: Partial<ModSlot>[] = []): ModSlot[] {
   return Array.from({ length: 8 }, (_, idx) => ({
@@ -32,6 +90,7 @@ function makeSteps(
       tie: d.tie ?? false,
       accent: d.accent ?? false,
       slide: d.slide ?? false,
+      slideTime: d.slideTime ?? computeRandomStepSlideTime('default-pattern', i),
       probability: d.probability ?? 100,
       ratchet: d.ratchet ?? 1,
       cutoffOffset: d.cutoffOffset ?? 0,
@@ -70,6 +129,10 @@ export const DEFAULT_PATTERN: SequencerPattern = {
 export const INIT_PATCH: SynthPatch = {
   osc1: {
     waveform: 'sawtooth',
+    noiseType: 'white',
+    pulseWidth: 50,
+    pwmDepth: 0,
+    pwmSource: 'lfo1',
     octave: 0,
     semitone: 0,
     fine: 0,
@@ -79,6 +142,10 @@ export const INIT_PATCH: SynthPatch = {
   },
   osc2: {
     waveform: 'square',
+    noiseType: 'white',
+    pulseWidth: 50,
+    pwmDepth: 0,
+    pwmSource: 'lfo2',
     octave: 0,
     semitone: 0,
     fine: 6,
@@ -144,6 +211,7 @@ export const INIT_PATCH: SynthPatch = {
     ringModMix: 0,
     analogDrift: 18,
     glide: 0,
+    glideCurve: 'exp',
     polyMode: 'poly',
     legato: false,
     volume: 0.78,
@@ -154,11 +222,31 @@ export const INIT_PATCH: SynthPatch = {
   },
 };
 
-export const FACTORY_PRESETS: Preset[] = [
+const RAW_FACTORY_PRESETS: Preset[] = [
+  ...PWM_AND_PADS_PRESETS_400,
+  ...DRUMS_AND_PERCUSSION_PRESETS_200,
   ...EXPERIMENTAL_PRESETS,
   ...EXPERIMENTAL_PRESETS_1000,
+  ...NOISE_PRESETS_1000,
+  ...ANALOG_PRESETS_1000,
 ];
 
+export const FACTORY_PRESETS: Preset[] = RAW_FACTORY_PRESETS.map((preset) =>
+  preset.pattern
+    ? {
+        ...preset,
+        pattern: applyRandomSlideTimesToPattern(preset.pattern, preset.id, false),
+      }
+    : preset
+);
+
 export const PRESET_CATEGORIES: string[] = Array.from(
-  new Set([...BASE_PRESET_CATEGORIES, ...EXPERIMENTAL_1000_CATEGORIES])
+  new Set([
+    ...PWM_AND_PADS_400_CATEGORIES,
+    ...BASE_PRESET_CATEGORIES,
+    ...EXPERIMENTAL_1000_CATEGORIES,
+    ...NOISE_1000_CATEGORIES,
+    ...ANALOG_1000_CATEGORIES,
+    ...DRUMS_AND_PERCUSSION_200_CATEGORIES,
+  ])
 );

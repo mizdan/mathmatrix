@@ -142,12 +142,12 @@ export const RotaryKnob: React.FC<RotaryKnobProps> = React.memo(
     const dims = useMemo(
       () =>
         size === 'lg'
-          ? { box: 72, r: 29, base: 25.4, skirt: 23.4, bevel: 17.8, cap: 16.0, stroke: 2.7, minW: 'min-w-[68px]' }
+          ? { box: 80, r: 32.2, base: 28.2, skirt: 26.0, bevel: 19.8, cap: 17.8, stroke: 2.9, minW: 'min-w-[74px]' }
           : size === 'md'
-          ? { box: 56, r: 22.2, base: 19.3, skirt: 17.7, bevel: 13.4, cap: 12.0, stroke: 2.3, minW: 'min-w-[52px]' }
+          ? { box: 62, r: 24.6, base: 21.4, skirt: 19.6, bevel: 14.9, cap: 13.4, stroke: 2.5, minW: 'min-w-[56px]' }
           : size === 'xs'
-          ? { box: 42, r: 16.6, base: 14.2, skirt: 13.0, bevel: 9.8, cap: 8.8, stroke: 2.0, minW: 'min-w-[40px]' }
-          : { box: 48, r: 19.2, base: 16.5, skirt: 15.1, bevel: 11.4, cap: 10.2, stroke: 2.2, minW: 'min-w-[44px]' },
+          ? { box: 46, r: 18.2, base: 15.6, skirt: 14.3, bevel: 10.8, cap: 9.7, stroke: 2.1, minW: 'min-w-[44px]' }
+          : { box: 52, r: 20.8, base: 17.9, skirt: 16.4, bevel: 12.4, cap: 11.1, stroke: 2.3, minW: 'min-w-[48px]' },
       [size]
     );
 
@@ -1047,17 +1047,5 @@ export const RotaryKnob: React.FC<RotaryKnobProps> = React.memo(
         </div>
       </div>
     );
-  },
-  (prev, next) =>
-    prev.value === next.value &&
-    prev.label === next.label &&
-    prev.sublabel === next.sublabel &&
-    prev.min === next.min &&
-    prev.max === next.max &&
-    prev.step === next.step &&
-    prev.defaultValue === next.defaultValue &&
-    prev.curve === next.curve &&
-    prev.bipolar === next.bipolar &&
-    prev.size === next.size &&
-    prev.accent === next.accent
+  }
 );

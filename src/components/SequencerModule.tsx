@@ -17,6 +17,11 @@ import {
   SCALES,
 } from '../audio/musicUtils';
 import {
+  DEFAULT_STEP_SLIDE_TIME,
+  MAX_STEP_SLIDE_TIME,
+  MIN_STEP_SLIDE_TIME,
+  RANDOM_SLIDE_MAX,
+  RANDOM_SLIDE_MIN,
   ScaleId,
   SequencerDirection,
   SequencerDivision,
@@ -37,16 +42,17 @@ interface SequencerModuleProps {
   activeBank: number; // 0..3 (A..D)
   onBankChange: (bank: number) => void;
   pattern: SequencerPattern;
-  onPatternChange: (next: SequencerPattern) => void;
+  onPatternChange: React.Dispatch<React.SetStateAction<SequencerPattern>>;
   onCopyPatternToNextBank: () => void;
 }
 
-type EditLane = 'note' | 'velocity' | 'gate' | 'probability' | 'ratchet' | 'cutoff';
+type EditLane = 'note' | 'velocity' | 'gate' | 'slide' | 'probability' | 'ratchet' | 'cutoff';
 
 const LANES: { id: EditLane; label: string }[] = [
   { id: 'note', label: 'Note' },
   { id: 'velocity', label: 'Velocity' },
   { id: 'gate', label: 'Gate' },
+  { id: 'slide', label: 'Slide' },
   { id: 'probability', label: 'Prob' },
   { id: 'ratchet', label: 'Ratchet' },
   { id: 'cutoff', label: 'Filter P-Lock' },
@@ -86,12 +92,14 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
     const isPaintingRef = useRef(false);
 
     const updatePattern = (patch: Partial<SequencerPattern>) => {
-      onPatternChange({ ...pattern, ...patch });
+      onPatternChange((prev) => ({ ...prev, ...patch }));
     };
 
     const updateStep = (idx: number, patch: Partial<StepData>) => {
-      const steps = pattern.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s));
-      onPatternChange({ ...pattern, steps });
+      onPatternChange((prev) => ({
+        ...prev,
+        steps: prev.steps.map((s, i) => (i === idx ? { ...s, ...patch } : s)),
+      }));
     };
 
     const handleTapTempo = () => {
@@ -141,6 +149,9 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
         const ratchetRoll = Math.random();
         const ratchet: 1 | 2 | 3 | 4 =
           active && ratchetRoll < 0.08 ? 3 : active && ratchetRoll < 0.18 ? 2 : 1;
+        const slideTime = Number(
+          (RANDOM_SLIDE_MIN + Math.random() * (RANDOM_SLIDE_MAX - RANDOM_SLIDE_MIN)).toFixed(4)
+        );
         return {
           active,
           note: qNote,
@@ -151,6 +162,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
           tie: false,
           accent,
           slide,
+          slideTime,
           probability: Math.random() < 0.2 ? 75 : 100,
           ratchet,
           cutoffOffset: accent ? 18 : Math.round((Math.random() * 2 - 1) * 16),
@@ -165,6 +177,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
         active: false,
         accent: false,
         slide: false,
+        slideTime: DEFAULT_STEP_SLIDE_TIME,
         tie: false,
         ratchet: 1 as const,
         cutoffOffset: 0,
@@ -191,6 +204,10 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
         updateStep(idx, { velocity: Math.max(15, Math.round(normY * 127)) });
       } else if (lane === 'gate') {
         updateStep(idx, { gate: Number((0.1 + normY * 0.9).toFixed(2)) });
+      } else if (lane === 'slide') {
+        const slideSec =
+          MIN_STEP_SLIDE_TIME + normY * (MAX_STEP_SLIDE_TIME - MIN_STEP_SLIDE_TIME);
+        updateStep(idx, { slideTime: Number(slideSec.toFixed(3)) });
       } else if (lane === 'probability') {
         updateStep(idx, { probability: Math.round(normY * 20) * 5 });
       } else if (lane === 'ratchet') {
@@ -215,6 +232,14 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
             label: step.tie ? 'TIE' : `${Math.round(step.gate * 100)}%`,
             bipolar: false,
           };
+        case 'slide': {
+          const st = step.slideTime ?? DEFAULT_STEP_SLIDE_TIME;
+          const pct = Math.max(
+            5,
+            Math.min(100, ((st - MIN_STEP_SLIDE_TIME) / (MAX_STEP_SLIDE_TIME - MIN_STEP_SLIDE_TIME)) * 100)
+          );
+          return { pct, label: `${Math.round(st * 1000)}m`, bipolar: false };
+        }
         case 'probability':
           return { pct: step.probability, label: `${step.probability}%`, bipolar: false };
         case 'ratchet':
@@ -515,8 +540,8 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
           </div>
         </div>
 
-        {/* Row 3: Vertically Stretched 16-Step Hardware Pad Grid (fills exact matched tab height) */}
-        <div className="grid grid-cols-4 sm:grid-cols-8 md:grid-cols-16 gap-1 flex-1 min-h-[170px] items-stretch">
+        {/* Row 3: Locked 16-Step Hardware Pad Grid (never collapses on VST3 resize) */}
+        <div className="grid grid-cols-16 gap-1 flex-1 min-h-[170px] items-stretch">
           {pattern.steps.map((step, idx) => {
             const isCurrent = isPlaying && currentStep === idx;
             const isSelected = selectedStep === idx;
@@ -528,7 +553,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
               <div
                 key={idx}
                 onClick={() => setSelectedStep(idx)}
-                className={`h-full flex flex-col justify-between gap-1 p-1 rounded-md border transition-colors ${
+                className={`relative h-full flex flex-col justify-between gap-1 p-1 rounded-md border transition-colors ${
                   isCurrent
                     ? 'hw-step-tile-current'
                     : isSelected
@@ -538,9 +563,16 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                     : 'hw-step-tile'
                 } ${!isInLength ? 'opacity-35' : ''}`}
               >
+                {/* Dedicated High-Contrast Top Playhead LED Bar */}
+                <div
+                  className={`h-1.5 w-full rounded-full shrink-0 transition-all ${
+                    isCurrent ? 'hw-playhead-led-active' : 'hw-playhead-led'
+                  }`}
+                />
+
                 {/* Step Index & Value */}
                 <div className="flex items-center justify-between text-[8.5px] font-mono tabular-nums leading-none shrink-0">
-                  <span className={isCurrent ? 'hw-text-accent2 font-bold' : 'hw-text-muted'}>
+                  <span className={isCurrent ? 'hw-text font-extrabold' : 'hw-text-muted'}>
                     {String(idx + 1).padStart(2, '0')}
                   </span>
                   <span className="hw-text font-semibold truncate">{bar.label}</span>
@@ -562,7 +594,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                       handleBarInteraction(idx, e, true);
                     }
                   }}
-                  className="relative flex-1 min-h-[110px] w-full rounded hw-glass-screen cursor-ns-resize overflow-hidden"
+                  className="relative flex-1 min-h-[104px] w-full rounded hw-glass-screen cursor-ns-resize overflow-hidden"
                 >
                   {/* Subtle horizontal LED bargraph calibration lines */}
                   <div
@@ -593,12 +625,19 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                         background: step.active
                           ? lane === 'gate'
                             ? `linear-gradient(0deg, ${skin.ledHex.green}, ${skin.envStroke.green})`
+                            : lane === 'slide'
+                            ? step.slide
+                              ? `linear-gradient(0deg, ${skin.ledHex.teal}, ${skin.envStroke.blue})`
+                              : `linear-gradient(0deg, ${skin.ledHex.blue}99, ${skin.envStroke.blue}99)`
                             : lane === 'ratchet'
                             ? `linear-gradient(0deg, ${skin.ledHex.teal}, ${skin.envStroke.teal})`
                             : `linear-gradient(0deg, ${skin.ledHex.blue}, ${skin.envStroke.blue})`
                           : 'rgba(120,135,150,0.28)',
                       }}
                     />
+                  )}
+                  {isCurrent && (
+                    <div className="absolute inset-0 pointer-events-none hw-playhead-beam" />
                   )}
                   <div className="absolute inset-0 hw-glass-glare" />
                 </div>
@@ -616,6 +655,8 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                       ? isCurrent
                         ? 'hw-btn-green'
                         : 'hw-btn-blue'
+                      : isCurrent
+                      ? 'hw-btn hw-playhead-pad-rest'
                       : 'hw-btn text-[#968b7e]'
                   }`}
                 >
@@ -692,8 +733,8 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
             </button>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5 font-mono tabular-nums">
-            <label className="flex items-center gap-1.5 hw-text-muted">
+          <div className="flex flex-wrap items-center gap-2 font-mono tabular-nums">
+            <label className="flex items-center gap-1 hw-text-muted">
               Note
               <input
                 type="range"
@@ -705,12 +746,12 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                     note: quantizeNoteToScale(Number(e.target.value), pattern.rootNote, pattern.scale),
                   })
                 }
-                className="hw-slider hw-slider-blue w-16"
+                className="hw-slider hw-slider-blue w-14"
               />
               <span className="hw-text font-semibold w-6">{midiToNoteName(insp.note)}</span>
             </label>
 
-            <label className="flex items-center gap-1.5 hw-text-muted">
+            <label className="flex items-center gap-1 hw-text-muted">
               Vel
               <input
                 type="range"
@@ -718,12 +759,12 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                 max={127}
                 value={insp.velocity}
                 onChange={(e) => updateStep(selectedStep, { velocity: Number(e.target.value) })}
-                className="hw-slider hw-slider-blue w-14"
+                className="hw-slider hw-slider-blue w-12"
               />
               <span className="hw-text font-semibold w-6">{insp.velocity}</span>
             </label>
 
-            <label className="flex items-center gap-1.5 hw-text-muted">
+            <label className="flex items-center gap-1 hw-text-muted">
               Gate
               <input
                 type="range"
@@ -731,12 +772,34 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                 max={100}
                 value={Math.round(insp.gate * 100)}
                 onChange={(e) => updateStep(selectedStep, { gate: Number(e.target.value) / 100 })}
-                className="hw-slider hw-slider-green w-14"
+                className="hw-slider hw-slider-green w-12"
               />
               <span className="hw-text font-semibold w-7">{Math.round(insp.gate * 100)}%</span>
             </label>
 
-            <label className="flex items-center gap-1.5 hw-text-muted">
+            <label
+              className="flex items-center gap-1 hw-text-muted"
+              title="Per-step exponential slide / portamento length (15ms – 300ms)"
+            >
+              Slide
+              <input
+                type="range"
+                aria-label="Step slide length"
+                min={Math.round(MIN_STEP_SLIDE_TIME * 1000)}
+                max={Math.round(MAX_STEP_SLIDE_TIME * 1000)}
+                step={1}
+                value={Math.round((insp.slideTime ?? DEFAULT_STEP_SLIDE_TIME) * 1000)}
+                onChange={(e) =>
+                  updateStep(selectedStep, { slideTime: Number((Number(e.target.value) / 1000).toFixed(3)) })
+                }
+                className="hw-slider hw-slider-blue w-12"
+              />
+              <span className="hw-text-accent font-semibold w-9">
+                {Math.round((insp.slideTime ?? DEFAULT_STEP_SLIDE_TIME) * 1000)}ms
+              </span>
+            </label>
+
+            <label className="flex items-center gap-1 hw-text-muted">
               Prob
               <input
                 type="range"
@@ -745,7 +808,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                 step={5}
                 value={insp.probability}
                 onChange={(e) => updateStep(selectedStep, { probability: Number(e.target.value) })}
-                className="hw-slider hw-slider-blue w-14"
+                className="hw-slider hw-slider-blue w-12"
               />
               <span className="hw-text-accent font-semibold w-7">{insp.probability}%</span>
             </label>
@@ -766,7 +829,7 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
               ))}
             </div>
 
-            <label className="flex items-center gap-1.5 hw-text-muted">
+            <label className="flex items-center gap-1 hw-text-muted">
               Cut
               <input
                 type="range"
@@ -774,9 +837,9 @@ export const SequencerModule: React.FC<SequencerModuleProps> = React.memo(
                 max={50}
                 value={insp.cutoffOffset}
                 onChange={(e) => updateStep(selectedStep, { cutoffOffset: Number(e.target.value) })}
-                className="hw-slider hw-slider-green w-14"
+                className="hw-slider hw-slider-green w-12"
               />
-              <span className="hw-text-accent2 font-semibold w-7">
+              <span className="hw-text-accent2 font-semibold w-6">
                 {insp.cutoffOffset > 0 ? `+${insp.cutoffOffset}` : insp.cutoffOffset}
               </span>
             </label>

@@ -13,7 +13,7 @@ import { useSkin } from './SkinContext';
 interface ModMatrixModuleProps {
   slots: ModSlot[];
   engine: SynthEngine;
-  onChange: (nextSlots: ModSlot[]) => void;
+  onChange: React.Dispatch<React.SetStateAction<ModSlot[]>>;
 }
 
 const SOURCES = Object.keys(MOD_SOURCE_LABELS) as ModSource[];
@@ -52,30 +52,31 @@ export const ModMatrixModule: React.FC<ModMatrixModuleProps> = React.memo(
     }, [engine]);
 
     const updateSlot = (index: number, patch: Partial<ModSlot>) => {
-      const next = slots.map((s, i) => {
-        if (i !== index) return s;
-        const merged = { ...s, ...patch };
-        if (
-          (patch.source && patch.source !== 'none') ||
-          (patch.destination && patch.destination !== 'none')
-        ) {
+      onChange((prev) =>
+        prev.map((s, i) => {
+          if (i !== index) return s;
+          const merged = { ...s, ...patch };
           if (
-            merged.source !== 'none' &&
-            merged.destination !== 'none' &&
-            patch.enabled === undefined
+            (patch.source && patch.source !== 'none') ||
+            (patch.destination && patch.destination !== 'none')
           ) {
-            merged.enabled = true;
-            if (merged.amount === 0) merged.amount = 25;
+            if (
+              merged.source !== 'none' &&
+              merged.destination !== 'none' &&
+              patch.enabled === undefined
+            ) {
+              merged.enabled = true;
+              if (merged.amount === 0) merged.amount = 25;
+            }
           }
-        }
-        return merged;
-      });
-      onChange(next);
+          return merged;
+        })
+      );
     };
 
     const resetMatrix = () => {
-      onChange(
-        slots.map((s) => ({
+      onChange((prev) =>
+        prev.map((s) => ({
           ...s,
           enabled: false,
           source: 'none',
@@ -121,8 +122,8 @@ export const ModMatrixModule: React.FC<ModMatrixModuleProps> = React.memo(
           </button>
         </div>
 
-        {/* Ultra-compact 2 columns × 4 rows fits right below Sequencer on one screen */}
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+        {/* Ultra-compact 2 columns × 4 rows locked layout right below Sequencer */}
+        <div className="grid grid-cols-2 gap-1.5">
           {slots.map((slot, idx) => {
             const isRouted =
               slot.enabled &&
@@ -133,7 +134,7 @@ export const ModMatrixModule: React.FC<ModMatrixModuleProps> = React.memo(
             return (
               <div
                 key={slot.id}
-                className={`synth-subpanel px-2 py-1.5 flex flex-wrap sm:flex-nowrap items-center gap-1.5 transition-colors ${
+                className={`synth-subpanel px-2 py-1.5 flex flex-nowrap items-center gap-1.5 transition-colors ${
                   isRouted ? '' : 'opacity-85'
                 }`}
               >
@@ -186,7 +187,7 @@ export const ModMatrixModule: React.FC<ModMatrixModuleProps> = React.memo(
                 </select>
 
                 {/* Bipolar Hardware Fader Slider + Live Activity Bar */}
-                <div className="flex items-center gap-1.5 w-full sm:w-[144px] shrink-0">
+                <div className="flex items-center gap-1.5 w-[144px] shrink-0">
                   <div className="flex flex-col flex-1 gap-0.5">
                     <input
                       type="range"

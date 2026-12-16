@@ -38,6 +38,7 @@ public:
     void setManualTransport (bool playing);
     void triggerUiNoteOn (int midiNote, int velocity);
     void triggerUiNoteOff (int midiNote);
+    void triggerAllNotesOff();
 
     juce::var getCurrentUiStateJson() const;
     mathmatrix::TelemetrySnapshot getTelemetry() const;
